@@ -1,0 +1,27 @@
+[package]
+name = "muxpilot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-binary CLI, daemon, MCP stdio server, and benchmark suite for muxpilot"
+
+[[bin]]
+name = "muxpilot"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+muxpilot-proto.workspace = true
+muxpilot-vt.workspace = true
+muxpilot-core.workspace = true
+muxpilot-mcp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/muxpilot-proto",
+    "crates/muxpilot-vt",
+    "crates/muxpilot-core",
+    "crates/muxpilot-mcp",
+    "crates/muxpilot-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+muxpilot-proto = { path = "crates/muxpilot-proto" }
+muxpilot-vt = { path = "crates/muxpilot-vt" }
+muxpilot-core = { path = "crates/muxpilot-core" }
+muxpilot-mcp = { path = "crates/muxpilot-mcp" }
+
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "process", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+vte = "0.15"
+regex = "1"
+sha2 = "0.10"
+hex = "0.4"
+libc = "0.2"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+proptest = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"

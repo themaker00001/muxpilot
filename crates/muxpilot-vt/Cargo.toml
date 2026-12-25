@@ -1,0 +1,19 @@
+[package]
+name = "muxpilot-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded VT ring buffer, OSC 133 parser, semantic state classifier, token folder, and secret redactor"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+vte.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
