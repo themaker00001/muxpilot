@@ -8,6 +8,7 @@
   <meta property="og:title" content="muxpilot — Native tmux -C Flight Controller for AI Agents">
   <meta property="og:description" content="Single 3.9 MB Rust binary uniting native tmux -C streaming, kernel PTY readiness, token folding, secret redaction, and crash-isolated Python plugins.">
   <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23141618'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-size='14' font-weight='700' fill='%23f5f2eb'%3Emp%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
@@ -225,7 +226,7 @@
             <tbody>
               <tr>
                 <td>Core runtime</td>
-                <td class="col-ours">Rust (3.8 MB, zero GC)</td>
+                <td class="col-ours">Rust (3.9 MB, zero GC)</td>
                 <td>Go binary</td>
                 <td>Python 3.10+ / uv</td>
                 <td>Node.js ≥ 18</td>
@@ -339,8 +340,8 @@
 Pending action: Restart api-worker (2 replicas)
 Do you want to proceed? [y/N]</code></pre>
             <div class="sim-controls">
-              <button type="button" class="btn btn-secondary btn-sm" id="sim-inspect">1. Inspect &amp; capture SHA-256</button>
-              <button type="button" class="btn btn-warn btn-sm" id="sim-mutate">Mutate screen (race!)</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="sim-inspect">1. Inspect SHA-256</button>
+              <button type="button" class="btn btn-warn btn-sm" id="sim-mutate">Mutate screen</button>
               <button type="button" class="btn btn-primary btn-sm" id="sim-approve" disabled>2. Approve Once</button>
               <button type="button" class="btn btn-ghost btn-sm" id="sim-reset">Reset</button>
             </div>
