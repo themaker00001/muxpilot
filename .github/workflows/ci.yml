@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting / strict zero-panic clippy
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Run unit, proptest, and live tmux tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release
+      - name: Run live tmux benchmark smoke check
+        run: ./target/release/muxpilot bench --iters 100

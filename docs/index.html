@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>muxpilot — Native tmux -C Flight Controller for AI Agents</title>
+  <meta name="description" content="muxpilot is a panic-hardened Rust tmux -C engine with 41x faster control-mode transport, race-free OSC 133 completion, 40x token folding, secret redaction, SHA-256 approval locking, SSH ControlMaster, a tablet bridge, and Python plugins.">
+  <meta property="og:title" content="muxpilot — Native tmux -C Flight Controller for AI Agents">
+  <meta property="og:description" content="Single 3.9 MB Rust binary uniting native tmux -C streaming, kernel PTY readiness, token folding, secret redaction, and crash-isolated Python plugins.">
+  <meta property="og:type" content="website">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" id="nav-brand">
+        <span class="brand-mark" aria-hidden="true">mp</span>
+        <span class="brand-name">muxpilot</span>
+      </a>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#playground">Playground</a>
+        <a href="#safety">Safety</a>
+        <a href="#integrations">Integrations</a>
+        <a class="nav-repo" href="https://github.com/themaker00001/muxpilot" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>The native <code>tmux -C</code> flight controller for AI agents.</h1>
+          <p class="lead">
+            A single <strong>3.9 MB</strong> panic-hardened Rust binary that replaces forked shell polling with persistent control-mode streaming, kernel PTY readiness checks, race-free OSC 133 completion, 40× token folding, default-on secret redaction, and crash-isolated Python plugins.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#integrations" id="hero-quickstart-btn">Get started</a>
+            <a class="btn btn-secondary" href="#architecture" id="hero-explore-btn">Explore the pipeline</a>
+            <a class="btn btn-ghost" href="https://github.com/themaker00001/muxpilot" target="_blank" rel="noopener">View source →</a>
+          </div>
+        </div>
+
+        <dl class="hero-metrics" aria-label="Verified tmux 3.4 benchmark highlights">
+          <div class="metric-row">
+            <dt>Control-mode speedup (p50)</dt>
+            <dd><strong>41.18×</strong><span>138 µs vs 5,683 µs CLI</span></dd>
+          </div>
+          <div class="metric-row">
+            <dt>Token reduction (300 pass + 1 fail)</dt>
+            <dd><strong>40.15×</strong><span>3,132 → 78 approx tokens</span></dd>
+          </div>
+          <div class="metric-row">
+            <dt>50k-line flood test</dt>
+            <dd><strong>480 ms</strong><span>post-flood ping 472 µs</span></dd>
+          </div>
+          <div class="metric-row">
+            <dt>Release binary / panics</dt>
+            <dd><strong>3.9 MB</strong><span>0 panics · zero unwrap/expect</span></dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Architecture Explorer -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">01 / System Architecture</p>
+          <h2>How every command flows through the engine</h2>
+          <p class="section-sub">Select any stage to inspect the Rust crate, wire protocol payload, and panic-isolation boundary.</p>
+        </div>
+
+        <div class="pipeline" role="tablist" aria-label="muxpilot pipeline stages" id="pipeline-stages">
+          <button class="stage is-active" type="button" role="tab" aria-selected="true" data-stage="clients" id="stage-clients">
+            <span class="stage-num">01</span>
+            <span class="stage-title">Clients</span>
+            <span class="stage-meta">MCP · CLI · Tablet Web</span>
+          </button>
+          <span class="stage-arrow" aria-hidden="true">→</span>
+          <button class="stage" type="button" role="tab" aria-selected="false" data-stage="engine" id="stage-engine">
+            <span class="stage-num">02</span>
+            <span class="stage-title">MuxPilotEngine</span>
+            <span class="stage-meta">Slots · Locks · Probe</span>
+          </button>
+          <span class="stage-arrow" aria-hidden="true">→</span>
+          <button class="stage" type="button" role="tab" aria-selected="false" data-stage="control" id="stage-control">
+            <span class="stage-num">03</span>
+            <span class="stage-title">Control Mode</span>
+            <span class="stage-meta">tmux -C · SSH · Flow</span>
+          </button>
+          <span class="stage-arrow" aria-hidden="true">→</span>
+          <button class="stage" type="button" role="tab" aria-selected="false" data-stage="vt" id="stage-vt">
+            <span class="stage-num">04</span>
+            <span class="stage-title">VT &amp; OSC 133</span>
+            <span class="stage-meta">Ring · State · Exit</span>
+          </button>
+          <span class="stage-arrow" aria-hidden="true">→</span>
+          <button class="stage" type="button" role="tab" aria-selected="false" data-stage="redact" id="stage-redact">
+            <span class="stage-num">05</span>
+            <span class="stage-title">Folder &amp; Redactor</span>
+            <span class="stage-meta">Deltas · Scrub Secrets</span>
+          </button>
+          <span class="stage-arrow" aria-hidden="true">→</span>
+          <button class="stage" type="button" role="tab" aria-selected="false" data-stage="plugins" id="stage-plugins">
+            <span class="stage-num">06</span>
+            <span class="stage-title">Python Plugins</span>
+            <span class="stage-meta">Unix NDJSON · Watchdog</span>
+          </button>
+        </div>
+
+        <div class="stage-detail" id="stage-detail" role="tabpanel" aria-live="polite">
+          <div class="detail-copy">
+            <div class="detail-kicker" id="detail-crate">crates/muxpilot-mcp &amp; crates/muxpilot-cli</div>
+            <h3 id="detail-title">Unified Frontends: MCP, CLI &amp; Tablet Companion</h3>
+            <p id="detail-desc">All clients drive the same MuxPilotEngine core. The MCP stdio adapter keeps context overhead lean with 14 default tools (plus opt-in tmux_raw and plugin_call), while muxpilot web serves a responsive mobile/tablet monitor protected by optional bearer auth.</p>
+            <dl class="detail-facts">
+              <div><dt>Fault boundary</dt><dd id="detail-fault">Typed JSON-RPC / HTTP errors — malformed requests never stall the tmux pipe.</dd></div>
+              <div><dt>Key guarantee</dt><dd id="detail-guarantee">Same engine semantics across Claude Code, Antigravity CLI, shell scripts, and tablet browsers.</dd></div>
+            </dl>
+          </div>
+          <div class="terminal-frame">
+            <div class="terminal-bar">
+              <span id="detail-wire-label">wire · stdio JSON-RPC 2.0</span>
+            </div>
+            <pre id="detail-wire"><code></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">02 / Verified Performance</p>
+          <h2>Measured on real <code>tmux 3.4</code> — not estimates</h2>
+          <p class="section-sub">Generated by <code>./target/release/muxpilot bench --iters 300</code> against isolated local sockets.</p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-block">
+            <h3>Command round-trip latency</h3>
+            <p class="bench-caption">Lower is better (microseconds, 300 iterations on Ubuntu 24.04 / <code>tmux 3.4</code>).</p>
+            <div class="bar-group">
+              <div class="bar-row">
+                <div class="bar-label"><span><code>tmux -C</code> p50</span><span class="mono">138 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-pine" style="width: 2.4%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span><code>tmux -C</code> p95</span><span class="mono">250 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-pine" style="width: 4.4%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span><code>tmux -C</code> p99</span><span class="mono">663 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-pine" style="width: 11.6%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span>Oneshot CLI p50</span><span class="mono">5,683 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-ink" style="width: 59.6%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span>Oneshot CLI p95</span><span class="mono">7,739 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-ink" style="width: 81.1%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span>Oneshot CLI p99</span><span class="mono">9,539 µs</span></div>
+                <div class="bar-track"><div class="bar-fill fill-ink" style="width: 100%"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench-block">
+            <h3>Token folding &amp; flood resilience</h3>
+            <p class="bench-caption">300 passing test lines + 1 failure + assertion + summary.</p>
+            <div class="bar-group">
+              <div class="bar-row">
+                <div class="bar-label"><span>Raw <code>capture-pane</code></span><span class="mono">3,132 tok (12,526 B)</span></div>
+                <div class="bar-track"><div class="bar-fill fill-ink" style="width: 100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-label"><span><code>muxpilot</code> folded</span><span class="mono">78 tok (312 B)</span></div>
+                <div class="bar-track"><div class="bar-fill fill-accent" style="width: 2.5%"></div></div>
+              </div>
+            </div>
+
+            <div class="comparison-mini">
+              <div class="mini-stat">
+                <span class="mini-num">480 ms</span>
+                <span class="mini-label">50,000-line burst ingested</span>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-num">5,000 lines</span>
+                <span class="mini-label">hard per-pane ring cap</span>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-num">472 µs</span>
+                <span class="mini-label">control-mode ping after flood</span>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-num">0</span>
+                <span class="mini-label">panics across all tests</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th class="col-ours">muxpilot</th>
+                <th>MadAppGang/tmux-mcp</th>
+                <th>laszlopere/mcp-tmux</th>
+                <th>aiterm-mcp</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Core runtime</td>
+                <td class="col-ours">Rust (3.8 MB, zero GC)</td>
+                <td>Go binary</td>
+                <td>Python 3.10+ / uv</td>
+                <td>Node.js ≥ 18</td>
+              </tr>
+              <tr>
+                <td>Persistent <code>tmux -C</code> + flow control</td>
+                <td class="col-ours">Yes (<code>pause-after</code> + resync)</td>
+                <td>No (CLI forks)</td>
+                <td>Opt-in (partial fallback)</td>
+                <td>No (CLI wrapper)</td>
+              </tr>
+              <tr>
+                <td>Kernel PTY readiness + OSC 133</td>
+                <td class="col-ours">Yes (<code>/proc</code> + <code>tcgetattr</code>)</td>
+                <td>Yes (Go)</td>
+                <td>No</td>
+                <td>Partial</td>
+              </tr>
+              <tr>
+                <td>Token folding + delta cursor</td>
+                <td class="col-ours">Yes (40.15× on noisy suite)</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Yes (~7× cited)</td>
+              </tr>
+              <tr>
+                <td>Default-on secret redaction</td>
+                <td class="col-ours">Yes</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td>SHA-256 approval-digest lock</td>
+                <td class="col-ours">Yes (send-lock verified)</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Yes (Claude only)</td>
+              </tr>
+              <tr>
+                <td>Remote SSH <code>ControlMaster</code></td>
+                <td class="col-ours">Yes (POSIX-safe + Termux)</td>
+                <td>No</td>
+                <td>Yes</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td>Tablet UI + Python plugins</td>
+                <td class="col-ours">Yes (built-in)</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Playground -->
+    <section class="section" id="playground">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">03 / Interactive Playground</p>
+          <h2>Try the token folder &amp; secret redactor live</h2>
+          <p class="section-sub">Runs client-side using the same rules as <code>crates/muxpilot-vt</code>. Paste noisy test output or sample credentials to inspect what reaches the LLM context.</p>
+        </div>
+
+        <div class="playground-toolbar">
+          <button type="button" class="btn btn-secondary btn-sm" id="pg-load-tests">Load test suite log</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="pg-load-secrets">Load secret leak sample</button>
+          <label class="toggle"><input type="checkbox" id="pg-fold" checked> Token folding</label>
+          <label class="toggle"><input type="checkbox" id="pg-redact" checked> Secret redaction</label>
+        </div>
+
+        <div class="playground-grid">
+          <div class="pg-pane">
+            <div class="pg-header">
+              <label for="pg-input">Raw terminal output</label>
+              <span class="mono" id="pg-raw-stats">0 bytes · 0 tok</span>
+            </div>
+            <textarea id="pg-input" spellcheck="false" aria-label="Raw terminal output"></textarea>
+          </div>
+          <div class="pg-pane">
+            <div class="pg-header">
+              <span>Sent to LLM context</span>
+              <span class="mono" id="pg-out-stats">0 bytes · 0 tok</span>
+            </div>
+            <pre class="pg-output" id="pg-output" aria-live="polite"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Approval Safety Simulator -->
+    <section class="section section-alt" id="safety">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">04 / Safety &amp; Panic Hardening</p>
+          <h2>Why <code>muxpilot</code> never blindly types <code>y Enter</code></h2>
+          <p class="section-sub">Test the real SHA-256 screen-digest lock (computed via Web Crypto) that stops stale approvals when terminal output changes mid-flight.</p>
+        </div>
+
+        <div class="safety-grid">
+          <div class="safety-term">
+            <div class="terminal-bar">
+              <span>pane %3 · permission_prompt</span>
+              <span class="mono" id="sim-lock-state">unlocked</span>
+            </div>
+            <pre id="sim-screen"><code>$ deploy-prod --region ap-south-1
+Pending action: Restart api-worker (2 replicas)
+Do you want to proceed? [y/N]</code></pre>
+            <div class="sim-controls">
+              <button type="button" class="btn btn-secondary btn-sm" id="sim-inspect">1. Inspect &amp; capture SHA-256</button>
+              <button type="button" class="btn btn-warn btn-sm" id="sim-mutate">Mutate screen (race!)</button>
+              <button type="button" class="btn btn-primary btn-sm" id="sim-approve" disabled>2. Approve Once</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="sim-reset">Reset</button>
+            </div>
+          </div>
+
+          <div class="safety-readout">
+            <div class="readout-item">
+              <span class="readout-label">Captured digest</span>
+              <code class="digest-box" id="sim-captured">—</code>
+            </div>
+            <div class="readout-item">
+              <span class="readout-label">Current screen digest</span>
+              <code class="digest-box" id="sim-current">—</code>
+            </div>
+            <div class="readout-item">
+              <span class="readout-label">Engine decision</span>
+              <div class="decision-box" id="sim-decision">Click <strong>1. Inspect &amp; capture SHA-256</strong> to begin.</div>
+            </div>
+            <ul class="safety-list">
+              <li><strong>Zero-panic Rust core:</strong> <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code>, and <code>indexing_slicing</code> are denied at compile time.</li>
+              <li><strong>Actor containment:</strong> compiled with <code>panic = "unwind"</code> and <code>catch_unwind</code> around frame decoding and VT ingestion.</li>
+              <li><strong>Strict ownership:</strong> user panes are never clobbered or killed; borrowed panes release with zero keys sent.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Integrations & Usage -->
+    <section class="section" id="integrations">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">05 / Integrations &amp; Quick Start</p>
+          <h2>Use it everywhere your agents work</h2>
+          <p class="section-sub">Local Mac/Linux, MCP coding clients, remote SSH servers, Android Termux, tablet browsers, and Python plugins.</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Integration guides" id="integration-tabs">
+          <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="mcp" id="tab-mcp">MCP Client</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="cli" id="tab-cli">Direct CLI</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="ssh" id="tab-ssh">Remote SSH / Termux</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="web" id="tab-web">Tablet Web Bridge</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="python" id="tab-python">Python Plugins</button>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-panel-bar">
+            <span id="code-title">Claude Code / Cursor / Codex / Antigravity MCP config</span>
+            <button type="button" class="copy-btn" id="copy-code">Copy</button>
+          </div>
+          <pre id="code-block"><code></code></pre>
+          <p class="code-note" id="code-note"></p>
+        </div>
+
+        <div class="tools-overview">
+          <h3>Default 14-tool MCP surface <span class="mono">(+2 opt-in advanced)</span></h3>
+          <div class="tool-columns">
+            <div>
+              <h4>Operate</h4>
+              <p class="mono">pane_open · pane_exec · pane_send · pane_repl · pane_watch · pane_close</p>
+            </div>
+            <div>
+              <h4>Inspect</h4>
+              <p class="mono">pane_read · pane_state · pane_list · slot_list</p>
+            </div>
+            <div>
+              <h4>Safety &amp; Diagnostics</h4>
+              <p class="mono">approval_inspect · approval_respond · trace_tail · server_info</p>
+            </div>
+            <div>
+              <h4>Opt-in (<code>--advanced</code>)</h4>
+              <p class="mono">tmux_raw · plugin_call</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>muxpilot</strong> · MIT License · Built in Rust with out-of-process Python plugins
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/themaker00001/muxpilot" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/themaker00001/muxpilot/actions/workflows/ci.yml" target="_blank" rel="noopener">CI Status</a>
+        <a href="https://github.com/themaker00001/muxpilot/blob/main/README.md" target="_blank" rel="noopener">README</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

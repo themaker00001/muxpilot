@@ -32,6 +32,7 @@ impl IsolatedServer {
             socket: TmuxSocket {
                 socket_path: Some(self.sock.clone()),
                 socket_name: None,
+                ssh: None,
             },
             session: self.session.clone(),
             ..EngineConfig::default()

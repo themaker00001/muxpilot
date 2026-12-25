@@ -1,0 +1,432 @@
+//! Lightweight, zero-extra-dependency HTTP/1.1 tablet companion bridge.
+//!
+//! Binds `127.0.0.1` by default (optional bearer token auth for LAN/Tailscale
+//! access) and exposes both a responsive tablet HTML interface and clean JSON
+//! endpoints backed directly by [`MuxPilotEngine`].
+
+use crate::engine::{ApprovalDecision, ExecRequest, MuxPilotEngine, OpenSlotRequest};
+use crate::error::CoreError;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{info, warn};
+
+/// Configuration for the tablet companion HTTP bridge.
+#[derive(Debug, Clone)]
+pub struct WebConfig {
+    /// Listen address (default `127.0.0.1:7878`).
+    pub bind: SocketAddr,
+    /// Optional shared bearer token required on `/api/*` requests.
+    pub token: Option<String>,
+}
+
+/// Start the companion HTTP server until `shutdown` resolves or the listener fails.
+pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), CoreError> {
+    if !cfg.bind.ip().is_loopback() && cfg.token.is_none() {
+        warn!(
+            bind = %cfg.bind,
+            "muxpilot web bound to non-loopback address without --token; anyone on the network can access it"
+        );
+    }
+
+    let listener = TcpListener::bind(cfg.bind).await?;
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, "muxpilot tablet companion bridge listening");
+
+    let token = Arc::new(cfg.token);
+
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let eng = engine.clone();
+        let tok = Arc::clone(&token);
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(stream, eng, tok).await {
+                warn!(error = %e, "web connection error");
+            }
+        });
+    }
+}
+
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    engine: MuxPilotEngine,
+    token: Arc<Option<String>>,
+) -> Result<(), CoreError> {
+    let mut buf = vec![0u8; 8192];
+    let mut total = Vec::new();
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let chunk = buf.get(..n).unwrap_or(&[]);
+        total.extend_from_slice(chunk);
+        if total.len() > MAX_REQUEST_BYTES {
+            write_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"payload too large"}"#).await?;
+            return Ok(());
+        }
+        if let Some(pos) = find_double_crlf(&total) {
+            header_end = pos;
+            break;
+        }
+    }
+
+    let header_bytes = total.get(..header_end).unwrap_or(&[]);
+    let header_text = String::from_utf8_lossy(header_bytes).into_owned();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let raw_target = req_parts.next().unwrap_or("/");
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_REQUEST_BYTES {
+        write_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"body too large"}"#).await?;
+        return Ok(());
+    }
+
+    let body_start = header_end.saturating_add(4);
+    while total.len().saturating_sub(body_start) < content_len {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = buf.get(..n).unwrap_or(&[]);
+        total.extend_from_slice(chunk);
+        if total.len() > MAX_REQUEST_BYTES {
+            write_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"body too large"}"#).await?;
+            return Ok(());
+        }
+    }
+    let body_slice = total.get(body_start..body_start.saturating_add(content_len)).unwrap_or(&[]);
+    let body_str = String::from_utf8_lossy(body_slice);
+
+    let (path, query) = split_path_query(raw_target);
+    let qparams = parse_query(query);
+
+    // Public tablet UI shell.
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        write_response(&mut stream, "200 OK", "text/html; charset=utf-8", TABLET_UI_HTML).await?;
+        return Ok(());
+    }
+
+    // Optional bearer auth for all /api/* endpoints.
+    if path.starts_with("/api/")
+        && let Some(expected) = token.as_deref()
+    {
+        let auth_ok = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()))
+            || qparams
+                .get("token")
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+        if !auth_ok {
+            write_response(&mut stream, "401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#).await?;
+            return Ok(());
+        }
+    }
+
+    let slot = qparams.get("slot").and_then(|s| s.parse::<u32>().ok());
+    let (status, payload): (&str, Result<Value, CoreError>) = match (method, path) {
+        ("GET", "/api/info") => ("200 OK", Ok(json!(engine.server_info().await))),
+        ("GET", "/api/panes") => ("200 OK", engine.list_panes().await.map(|v| json!(v))),
+        ("GET", "/api/slots") => ("200 OK", Ok(json!(engine.list_slots().await))),
+        ("GET", "/api/trace") => {
+            let limit = qparams
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(500);
+            ("200 OK", Ok(json!(engine.trace_tail(limit))))
+        }
+        ("GET", "/api/state") => (
+            "200 OK",
+            engine.pane_state(slot, None).await.map(|v| json!(v)),
+        ),
+        ("GET", "/api/read") => {
+            let since_seq = qparams.get("since_seq").and_then(|s| s.parse::<u64>().ok());
+            let fold = qparams.get("fold").map(|s| s != "false");
+            let redact = qparams.get("redact").map(|s| s != "false");
+            (
+                "200 OK",
+                engine
+                    .read_pane(slot, None, since_seq, None, None, fold, redact)
+                    .await
+                    .map(|v| json!(v)),
+            )
+        }
+        ("GET", "/api/approval/inspect") => (
+            "200 OK",
+            engine.approval_inspect(slot, None).await.map(|v| json!(v)),
+        ),
+        ("POST", "/api/open") => {
+            let body: Value = serde_json::from_str(&body_str).unwrap_or_else(|_| json!({}));
+            let req = OpenSlotRequest {
+                slot: body.get("slot").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+                window: body.get("window").and_then(Value::as_bool).unwrap_or(false),
+                label: body.get("label").and_then(Value::as_str).map(str::to_owned),
+                borrow_pane_id: body.get("borrow").and_then(Value::as_str).map(str::to_owned),
+            };
+            ("200 OK", engine.open_slot(req).await.map(|v| json!(v)))
+        }
+        ("POST", "/api/exec") => match serde_json::from_str::<Value>(&body_str) {
+            Ok(body) => {
+                let command = body
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if command.is_empty() {
+                    ("400 Bad Request", Err(CoreError::InvalidArgument("command is required".to_owned())))
+                } else {
+                    let req = ExecRequest {
+                        slot: body.get("slot").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+                        pane_id: None,
+                        command,
+                        timeout_ms: body.get("timeout_ms").and_then(Value::as_u64),
+                        until_pattern: body.get("until_pattern").and_then(Value::as_str).map(str::to_owned),
+                        quiescence_ms: body.get("quiescence_ms").and_then(Value::as_u64),
+                        fold: body.get("fold").and_then(Value::as_bool),
+                        redact: body.get("redact").and_then(Value::as_bool),
+                    };
+                    ("200 OK", engine.exec(req).await.map(|v| json!(v)))
+                }
+            }
+            Err(e) => ("400 Bad Request", Err(CoreError::Json(e))),
+        },
+        ("POST", "/api/send") => match serde_json::from_str::<Value>(&body_str) {
+            Ok(body) => {
+                let keys = body.get("keys").and_then(Value::as_str).unwrap_or("");
+                let literal = body.get("literal").and_then(Value::as_bool).unwrap_or(true);
+                let enter = body.get("enter").and_then(Value::as_bool).unwrap_or(false);
+                let s = body.get("slot").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+                (
+                    "200 OK",
+                    engine
+                        .send_keys(s, None, keys, literal, enter)
+                        .await
+                        .map(|pid| json!({ "pane_id": pid, "sent": true })),
+                )
+            }
+            Err(e) => ("400 Bad Request", Err(CoreError::Json(e))),
+        },
+        ("POST", "/api/approval/respond") => match serde_json::from_str::<Value>(&body_str) {
+            Ok(body) => {
+                let digest = body.get("digest").and_then(Value::as_str).unwrap_or("");
+                let s = body.get("slot").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+                let decision = match body.get("decision").and_then(Value::as_str) {
+                    Some("approve_once") => Some(ApprovalDecision::ApproveOnce),
+                    Some("deny") => Some(ApprovalDecision::Deny),
+                    _ => None,
+                };
+                match decision {
+                    Some(d) => (
+                        "200 OK",
+                        engine
+                            .approval_respond(s, None, digest, d)
+                            .await
+                            .map(|pid| json!({ "pane_id": pid, "applied": true })),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        Err(CoreError::InvalidArgument("decision must be approve_once or deny".to_owned())),
+                    ),
+                }
+            }
+            Err(e) => ("400 Bad Request", Err(CoreError::Json(e))),
+        },
+        _ => ("404 Not Found", Err(CoreError::NotFound(path.to_owned()))),
+    };
+
+    match payload {
+        Ok(val) => {
+            let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+            write_response(&mut stream, status, "application/json", &text).await?;
+        }
+        Err(err) => {
+            let err_status = if status == "200 OK" {
+                match err {
+                    CoreError::ApprovalDigestMismatch { .. } => "409 Conflict",
+                    CoreError::NotFound(_) => "404 Not Found",
+                    CoreError::PolicyRefused(_) => "403 Forbidden",
+                    CoreError::InvalidArgument(_) => "400 Bad Request",
+                    _ => "500 Internal Server Error",
+                }
+            } else {
+                status
+            };
+            let text = serde_json::to_string(&json!({ "error": err.to_string() }))
+                .unwrap_or_else(|_| r#"{"error":"internal"}"#.to_owned());
+            write_response(&mut stream, err_status, "application/json", &text).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await
+}
+
+fn find_double_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn split_path_query(target: &str) -> (&str, &str) {
+    target.split_once('?').unwrap_or((target, ""))
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(k.to_owned(), v.to_owned());
+    }
+    map
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+const TABLET_UI_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>muxpilot · Tablet Companion</title>
+<style>
+  :root{--bg:#f4f1ea;--ink:#141618;--muted:#5c6166;--line:#d8d2c7;--panel:#fffdf9;--term:#15171a;--term-ink:#e7e4dc;--accent:#c85a17;--ok:#1b6b4a;}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.45}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+  h1{margin:0;font-size:1.05rem;letter-spacing:-0.01em}
+  main{max-width:980px;margin:0 auto;padding:18px;display:grid;gap:16px}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  input,button,select{font:inherit;padding:9px 12px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+  input[type=text]{flex:1;min-width:180px}
+  button{cursor:pointer;font-weight:600}
+  button.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+  button.danger{color:var(--accent);border-color:var(--accent)}
+  pre{margin:0;padding:14px;background:var(--term);color:var(--term-ink);overflow:auto;max-height:52vh;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+  .meta{font-size:0.85rem;color:var(--muted)}
+  .panel{border:1px solid var(--line);background:var(--panel);padding:14px}
+  .digest{font-family:ui-monospace,Menlo,monospace;font-size:0.8rem;word-break:break-all;color:var(--ok)}
+</style>
+</head>
+<body>
+<header>
+  <h1>muxpilot · Tablet Companion</h1>
+  <div class="meta" id="status">connecting…</div>
+</header>
+<main>
+  <section class="panel row">
+    <label for="slot">Slot</label>
+    <select id="slot"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+    <input id="token" type="text" placeholder="Optional bearer token" style="max-width:220px">
+    <button id="refresh">Refresh</button>
+    <button id="interrupt" class="danger">Interrupt (C-c)</button>
+  </section>
+  <section class="panel">
+    <div class="row" style="margin-bottom:10px">
+      <input id="cmd" type="text" placeholder="Run bare command in slot… (e.g. cargo test)">
+      <button id="run" class="primary">Run</button>
+    </div>
+    <pre id="out">Waiting for pane output…</pre>
+    <div class="meta" id="stats" style="margin-top:8px"></div>
+  </section>
+  <section class="panel">
+    <div class="row" style="justify-content:space-between">
+      <strong>Approval Digest Lock</strong>
+      <div class="row">
+        <button id="inspect">Inspect Prompt</button>
+        <button id="approve" class="primary" disabled>Approve Once</button>
+        <button id="deny" class="danger" disabled>Deny</button>
+      </div>
+    </div>
+    <div class="digest" id="digest" style="margin-top:8px">No digest inspected yet.</div>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let lastDigest=null;
+function hdr(){const t=$("token").value.trim();return t?{"Authorization":"Bearer "+t,"Content-Type":"application/json"}:{"Content-Type":"application/json"};}
+async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{...hdr(),...(opt.headers||{})}});const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j;}
+async function refresh(){
+  try{
+    const slot=$("slot").value;
+    const info=await api("/api/info");
+    $("status").textContent=`tmux ${info.tmux_version} · session ${info.session} · ${info.open_slots} open slot(s)`;
+    const rd=await api(`/api/read?slot=${slot}&fold=true&redact=true`);
+    $("out").textContent=rd.text||"(empty)";
+    const st=rd.fold_stats;
+    $("stats").textContent=`cursor=${rd.cursor} · redacted=${rd.redacted_count}`+(st?` · fold=${st.reduction_ratio.toFixed(2)}x (${st.approx_raw_tokens}→${st.approx_folded_tokens} tok)`:"");
+  }catch(e){$("status").textContent=e.message;}
+}
+$("refresh").onclick=refresh;
+$("run").onclick=async()=>{const c=$("cmd").value.trim();if(!c)return;try{const r=await api("/api/exec",{method:"POST",body:JSON.stringify({slot:+$("slot").value,command:c})});$("out").textContent=r.read.text||"(no output)";$("stats").textContent=`completed_by=${r.completed_by} · exit=${r.exit_code} · ${r.duration_ms}ms`;$("cmd").value="";}catch(e){$("stats").textContent=e.message;}};
+$("interrupt").onclick=async()=>{try{await api("/api/send",{method:"POST",body:JSON.stringify({slot:+$("slot").value,keys:"C-c",literal:false})});refresh();}catch(e){$("stats").textContent=e.message;}};
+$("inspect").onclick=async()=>{try{const r=await api(`/api/approval/inspect?slot=${$("slot").value}`);lastDigest=r.digest;$("digest").textContent=`SHA-256: ${r.digest} (${r.semantic.kind})`;$("approve").disabled=false;$("deny").disabled=false;}catch(e){$("digest").textContent=e.message;}};
+async function respond(decision){if(!lastDigest)return;try{await api("/api/approval/respond",{method:"POST",body:JSON.stringify({slot:+$("slot").value,digest:lastDigest,decision})});$("digest").textContent=`Sent ${decision} (digest matched).`;lastDigest=null;$("approve").disabled=true;$("deny").disabled=true;refresh();}catch(e){$("digest").textContent="Rejected: "+e.message;}}
+$("approve").onclick=()=>respond("approve_once");
+$("deny").onclick=()=>respond("deny");
+refresh();
+</script>
+</body>
+</html>
+"#;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_query_and_compares_tokens_safely() {
+        let q = parse_query("slot=2&fold=true&empty");
+        assert_eq!(q.get("slot").map(String::as_str), Some("2"));
+        assert_eq!(q.get("fold").map(String::as_str), Some("true"));
+        assert!(constant_time_eq(b"secret123", b"secret123"));
+        assert!(!constant_time_eq(b"secret123", b"secret124"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+}

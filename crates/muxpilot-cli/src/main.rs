@@ -2,11 +2,13 @@
 
 use clap::{Parser, Subcommand};
 use muxpilot_core::{
-    EngineConfig, ExecRequest, MuxPilotEngine, OpenSlotRequest, PluginSpec, TmuxSocket,
+    EngineConfig, ExecRequest, MuxPilotEngine, OpenSlotRequest, PluginSpec, SshTarget, TmuxSocket,
+    WebConfig, serve_web,
 };
 use muxpilot_mcp::{McpOptions, serve_stdio};
 use muxpilot_vt::{fold_lines, redact_secrets};
 use serde_json::json;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -26,6 +28,14 @@ struct Cli {
     /// Named tmux socket (`tmux -L <name>`).
     #[arg(long, global = true)]
     socket_name: Option<String>,
+
+    /// Remote SSH target using `ControlMaster` multiplexing (e.g. `user@host` or Termux `u0_a123@phone`).
+    #[arg(long, global = true)]
+    ssh_host: Option<String>,
+
+    /// Extra SSH option argument (repeatable, e.g. `--ssh-opt=-p --ssh-opt=8022`).
+    #[arg(long = "ssh-opt", global = true)]
+    ssh_opts: Vec<String>,
 
     /// Attach read-only (`-f read-only`).
     #[arg(long, global = true)]
@@ -57,6 +67,15 @@ enum Commands {
         /// Optional Python plugin scripts to launch automatically (`name:path`).
         #[arg(long = "plugin")]
         plugins: Vec<String>,
+    },
+    /// Run the responsive HTTP tablet companion UI & REST API bridge.
+    Web {
+        /// Listen address (defaults to loopback for safety).
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: SocketAddr,
+        /// Optional bearer token protecting `/api/*` endpoints (falls back to `MUXPILOT_WEB_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Show muxpilot version, tmux version, and detected capabilities.
     Info,
@@ -112,10 +131,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let ssh = cli.ssh_host.map(|host| SshTarget {
+        host,
+        options: cli.ssh_opts,
+        control_dir: None,
+    });
     let base_cfg = EngineConfig {
         socket: TmuxSocket {
             socket_path: cli.socket_path,
             socket_name: cli.socket_name,
+            ssh,
         },
         session: cli.session,
         read_only: cli.read_only,
@@ -127,6 +152,14 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.cmd {
         Commands::Bench { iters, json_out } => {
             run_benchmarks(iters, json_out).await?;
+        }
+        Commands::Web { bind, token } => {
+            let token = token.or_else(|| std::env::var("MUXPILOT_WEB_TOKEN").ok().filter(|s| !s.is_empty()));
+            let engine = MuxPilotEngine::start(base_cfg).await?;
+            println!("muxpilot tablet companion listening on http://{bind}");
+            let res = serve_web(engine.clone(), WebConfig { bind, token }).await;
+            engine.shutdown().await;
+            res?;
         }
         Commands::Mcp { advanced, plugins } => {
             let engine = MuxPilotEngine::start(base_cfg).await?;
@@ -213,6 +246,7 @@ async fn run_benchmarks(iters: usize, json_out: Option<PathBuf>) -> Result<(), B
         socket: TmuxSocket {
             socket_path: Some(sock_path.clone()),
             socket_name: None,
+            ssh: None,
         },
         session: session.clone(),
         ..EngineConfig::default()

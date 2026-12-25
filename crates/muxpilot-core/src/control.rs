@@ -16,23 +16,151 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 
-/// Connection target identifying which local `tmux` socket to attach to.
+/// Remote SSH target using `ControlMaster` connection multiplexing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    /// Destination (`user@host` or `~/.ssh/config` alias).
+    pub host: String,
+    /// Extra arguments passed to `ssh` (e.g. `["-p", "2222", "-J", "bastion"]`).
+    pub options: Vec<String>,
+    /// Private directory (`0700`) storing `ControlPath` sockets.
+    pub control_dir: Option<PathBuf>,
+}
+
+impl SshTarget {
+    /// Validate destination string so it cannot be interpreted as an SSH flag or contain whitespace/control bytes.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err(CoreError::InvalidArgument("ssh host cannot be empty".to_owned()));
+        }
+        if host.starts_with('-') {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid ssh host '{host}': must not start with '-'"
+            )));
+        }
+        if host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid ssh host '{host}': contains whitespace or control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Build a base `ssh` command configured with `ControlMaster` multiplexing.
+    pub fn base_command(&self) -> Result<Command, CoreError> {
+        self.validate()?;
+        let mut cmd = Command::new("ssh");
+        let has_override = self.options.iter().any(|a| {
+            a.contains("ControlMaster") || a.contains("ControlPath") || a.contains("ControlPersist")
+        });
+        if !has_override {
+            let dir = self.control_dir.clone().unwrap_or_else(default_ssh_control_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let sock_pattern = dir.join("ssh-%C");
+            cmd.arg("-o").arg("ControlMaster=auto");
+            cmd.arg("-o").arg("ControlPersist=10m");
+            cmd.arg("-o").arg(format!("ControlPath={}", sock_pattern.display()));
+        }
+        cmd.arg("-o").arg("BatchMode=yes");
+        for opt in &self.options {
+            cmd.arg(opt);
+        }
+        cmd.arg(&self.host);
+        Ok(cmd)
+    }
+}
+
+fn default_ssh_control_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("muxpilot-ssh")
+}
+
+/// Strictly single-quote an argument for remote POSIX shells over SSH.
+#[must_use]
+pub fn quote_posix_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    let safe_bare = arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b',')
+    });
+    if safe_bare {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Connection target identifying which local or remote (SSH) `tmux` socket to attach to.
 #[derive(Debug, Clone, Default)]
 pub struct TmuxSocket {
     /// Explicit socket path (`tmux -S <path>`).
     pub socket_path: Option<PathBuf>,
     /// Named socket (`tmux -L <name>`).
     pub socket_name: Option<String>,
+    /// Optional SSH `ControlMaster` target for remote hosts (including Termux `sshd`).
+    pub ssh: Option<SshTarget>,
 }
 
 impl TmuxSocket {
-    /// Append `-S` or `-L` flags to a `tokio::process::Command`.
+    /// True when targeting a remote host over SSH.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.ssh.is_some()
+    }
+
+    /// Append `-S` or `-L` flags to a local `tokio::process::Command`.
     pub fn apply_to(&self, cmd: &mut Command) {
         if let Some(ref p) = self.socket_path {
             cmd.arg("-S").arg(p);
         } else if let Some(ref n) = self.socket_name {
             cmd.arg("-L").arg(n);
         }
+    }
+
+    /// Build a `tokio::process::Command` running `tmux <socket-flags> <tmux_args...>`
+    /// either locally or over multiplexed SSH.
+    pub fn build_tmux_command(&self, tmux_args: &[&str]) -> Result<Command, CoreError> {
+        if let Some(ref ssh) = self.ssh {
+            let mut cmd = ssh.base_command()?;
+            let mut remote_parts: Vec<String> = vec!["tmux".to_owned()];
+            if let Some(ref p) = self.socket_path {
+                remote_parts.push("-S".to_owned());
+                remote_parts.push(quote_posix_arg(&p.to_string_lossy()));
+            } else if let Some(ref n) = self.socket_name {
+                remote_parts.push("-L".to_owned());
+                remote_parts.push(quote_posix_arg(n));
+            }
+            for arg in tmux_args {
+                remote_parts.push(quote_posix_arg(arg));
+            }
+            cmd.arg(remote_parts.join(" "));
+            return Ok(cmd);
+        }
+
+        let mut cmd = Command::new("tmux");
+        self.apply_to(&mut cmd);
+        for arg in tmux_args {
+            cmd.arg(arg);
+        }
+        Ok(cmd)
     }
 }
 
@@ -100,11 +228,6 @@ impl ControlModeClient {
         // external subprocesses once attached — critical for tmux 3.5a safety!).
         ensure_session_exists(&cfg.socket, &cfg.session).await?;
 
-        let mut proc_cmd = Command::new("tmux");
-        cfg.socket.apply_to(&mut proc_cmd);
-        proc_cmd.arg("-C").arg("attach-session").arg("-t").arg(&cfg.session);
-
-        // Build attach flags safely according to detected tmux capabilities.
         let mut flags = Vec::new();
         if capabilities.supports_ignore_size {
             flags.push("ignore-size");
@@ -112,9 +235,13 @@ impl ControlModeClient {
         if cfg.read_only {
             flags.push("read-only");
         }
-        if !flags.is_empty() {
-            proc_cmd.arg("-f").arg(flags.join(","));
+        let flags_joined = flags.join(",");
+        let mut attach_args: Vec<&str> = vec!["-C", "attach-session", "-t", &cfg.session];
+        if !flags_joined.is_empty() {
+            attach_args.push("-f");
+            attach_args.push(&flags_joined);
         }
+        let mut proc_cmd = cfg.socket.build_tmux_command(&attach_args)?;
 
         proc_cmd
             .stdin(Stdio::piped())
@@ -399,11 +526,9 @@ impl ControlModeClient {
     }
 }
 
-/// Probe `tmux -V` on the host.
+/// Probe `tmux -V` on the local host or remote SSH target.
 pub async fn probe_tmux_version(socket: &TmuxSocket) -> Result<TmuxVersion, CoreError> {
-    let mut cmd = Command::new("tmux");
-    let _ = socket;
-    cmd.arg("-V");
+    let mut cmd = socket.build_tmux_command(&["-V"])?;
     let out = cmd
         .output()
         .await
@@ -418,9 +543,7 @@ pub async fn probe_tmux_version(socket: &TmuxSocket) -> Result<TmuxVersion, Core
 }
 
 async fn ensure_session_exists(socket: &TmuxSocket, session: &str) -> Result<(), CoreError> {
-    let mut has = Command::new("tmux");
-    socket.apply_to(&mut has);
-    has.arg("has-session").arg("-t").arg(session);
+    let mut has = socket.build_tmux_command(&["has-session", "-t", session])?;
     has.stdout(Stdio::null()).stderr(Stdio::null());
     if let Ok(status) = has.status().await
         && status.success()
@@ -428,26 +551,23 @@ async fn ensure_session_exists(socket: &TmuxSocket, session: &str) -> Result<(),
         return Ok(());
     }
 
-    let mut new_s = Command::new("tmux");
-    socket.apply_to(&mut new_s);
-    new_s
-        .arg("new-session")
-        .arg("-d")
-        .arg("-s")
-        .arg(session)
-        .arg("-x")
-        .arg("120")
-        .arg("-y")
-        .arg("36");
+    let mut new_s = socket.build_tmux_command(&[
+        "new-session",
+        "-d",
+        "-s",
+        session,
+        "-x",
+        "120",
+        "-y",
+        "36",
+    ])?;
     let out = new_s
         .output()
         .await
         .map_err(|e| CoreError::Transport(format!("failed to create session '{session}': {e}")))?;
     if !out.status.success() {
         // Race condition: another client may have created it between has-session and new-session.
-        let mut recheck = Command::new("tmux");
-        socket.apply_to(&mut recheck);
-        recheck.arg("has-session").arg("-t").arg(session);
+        let mut recheck = socket.build_tmux_command(&["has-session", "-t", session])?;
         recheck.stdout(Stdio::null()).stderr(Stdio::null());
         if let Ok(st) = recheck.status().await
             && st.success()
@@ -469,5 +589,39 @@ pub fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         s.clone()
     } else {
         "unknown panic payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ssh_host_and_quotes_remote_args() {
+        let bad_flag = SshTarget {
+            host: "-oProxyCommand=id".to_owned(),
+            options: Vec::new(),
+            control_dir: None,
+        };
+        assert!(bad_flag.validate().is_err());
+
+        let bad_ws = SshTarget {
+            host: "user@host;rm -rf /".to_owned(),
+            options: Vec::new(),
+            control_dir: None,
+        };
+        assert!(bad_ws.validate().is_err());
+
+        let ok = SshTarget {
+            host: "u0_a123@100.64.0.9".to_owned(),
+            options: vec!["-p".to_owned(), "8022".to_owned()],
+            control_dir: None,
+        };
+        assert!(ok.validate().is_ok());
+
+        assert_eq!(quote_posix_arg("dev:1"), "dev:1");
+        assert_eq!(quote_posix_arg("it's $(id)"), "'it'\\''s $(id)'");
+        assert_eq!(quote_posix_arg(""), "''");
     }
 }

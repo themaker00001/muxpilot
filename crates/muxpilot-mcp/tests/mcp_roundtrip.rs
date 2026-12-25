@@ -19,6 +19,7 @@ async fn mcp_default_surface_and_roundtrip() {
         socket: TmuxSocket {
             socket_path: Some(sock.clone()),
             socket_name: None,
+            ssh: None,
         },
         session: "it-mcp".to_owned(),
         ..EngineConfig::default()

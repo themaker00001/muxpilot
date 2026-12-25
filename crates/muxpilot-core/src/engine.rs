@@ -919,9 +919,16 @@ impl MuxPilotEngine {
     ) -> Result<PaneStateReport, CoreError> {
         let (pane_id, resolved_slot) = self.resolve_existing_pane(slot, pane_id_override).await?;
         let info = self.fetch_pane_info(&pane_id).await?;
-        let tty = self
-            .probe
-            .probe_pane(info.pane_pid, Some(&info.pane_tty), Some(&info.foreground_cmd));
+        let tty = if self.cfg.socket.is_remote() {
+            TtyProbe {
+                foreground_comm: Some(info.foreground_cmd.clone()),
+                foreground_is_shell: crate::platform::is_shell_name(&info.foreground_cmd),
+                ..TtyProbe::default()
+            }
+        } else {
+            self.probe
+                .probe_pane(info.pane_pid, Some(&info.pane_tty), Some(&info.foreground_cmd))
+        };
 
         let (alt_screen, osc_state, last_exit, cursor, tail) = {
             let g = self.buffers.lock().await;
