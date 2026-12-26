@@ -1,12 +1,19 @@
-# muxpilot
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-wordmark.svg">
+    <img alt="muxpilot logo" src="docs/assets/logo-wordmark.svg" width="320">
+  </picture>
+</p>
 
-> **The native `tmux -C` flight controller for AI agents** — panic-hardened **Rust core**, **41× faster** control-mode transport, race-free **OSC 133** completion, **40× token folding**, default-on **secret redaction**, **SHA-256 approval locking**, **SSH `ControlMaster`** remote targets, a **tablet companion bridge**, and **out-of-process Python plugins**.
+> **The native `tmux -C` flight controller for AI agents** — panic-hardened **Rust core**, **41× faster** control-mode transport, race-free **OSC 133** completion, **40× token folding**, default-on **secret redaction**, **SHA-256 approval locking**, **SSH `ControlMaster`** remote targets, a **live-SSE tablet companion bridge**, and **out-of-process Python plugins**.
 
 [![CI](https://github.com/themaker00001/muxpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/themaker00001/muxpilot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/themaker00001/muxpilot?color=c24e17)](https://github.com/themaker00001/muxpilot/releases)
 [![Pages](https://github.com/themaker00001/muxpilot/actions/workflows/pages.yml/badge.svg)](https://themaker00001.github.io/muxpilot/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1b6b4a.svg)](#license)
 
-**Live Interactive Site:** [themaker00001.github.io/muxpilot](https://themaker00001.github.io/muxpilot/) — explore the architecture pipeline, live benchmarks, token folder & secret redactor playground, approval-digest simulator, and integration configs.
+**Live Interactive Site:** [themaker00001.github.io/muxpilot](https://themaker00001.github.io/muxpilot/) — explore the architecture pipeline, live benchmarks, token folder & secret redactor playground, approval-digest simulator, SVG logo kit, and integration configs.
 
 ---
 
@@ -14,7 +21,7 @@
 
 Most terminal MCP servers fork a fresh `tmux` subprocess per call, poll raw screens with `sleep`, dump thousands of tokens of repetitive logs back into the LLM, leak secrets into context, and blindly inject `y\n` into prompts.
 
-`muxpilot` replaces that entire pattern with a single **3.9 MB** stripped Rust binary:
+`muxpilot` replaces that entire pattern with a single **4.0 MB** stripped Rust binary:
 
 | Capability | `muxpilot` | Typical `tmux` MCP |
 |---|---|---|
@@ -31,7 +38,7 @@ Most terminal MCP servers fork a fresh `tmux` subprocess per call, poll raw scre
 
 ---
 
-## Measured Benchmarks (`tmux 3.4`, release build `3.9M`)
+## Measured Benchmarks (`tmux 3.4`, release build `4.0M`)
 
 Reproducible via `./target/release/muxpilot bench --iters 300 --json-out benchmarks/results/latest.json`:
 
@@ -97,9 +104,17 @@ flowchart TB
 
 ## Quick Start
 
-### 1. Build from Source
+### 1. Install (Prebuilt Binary or Source)
 
-Requires Rust (1.85+ / 2024 edition) and `tmux` (`3.2+` recommended; `3.4` verified live).
+One-line install with SHA-256 checksum verification (`linux-x86_64`, `linux-arm64`, `darwin-arm64`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/themaker00001/muxpilot/main/scripts/install.sh | bash
+muxpilot doctor
+muxpilot register --client claude
+```
+
+Or build from source (requires Rust 1.85+ / 2024 edition and `tmux` `3.2+`; `3.4` verified live):
 
 ```bash
 git clone https://github.com/themaker00001/muxpilot.git
@@ -107,15 +122,48 @@ cd muxpilot
 cargo build --release
 ```
 
+### 2. Diagnostics, Self-Registration & Config (`v0.2.0`)
+
+```bash
+# Check tmux, ssh, python3, optional adb, and config status
+muxpilot doctor
+
+# Safely merge into Claude Code, Cursor, Codex, or Antigravity (creates .bak backup)
+muxpilot register --client claude
+muxpilot register --client cursor --project
+muxpilot register --client antigravity --advanced --dry-run
+```
+
+Optional `~/.config/muxpilot/config.toml` (override with `MUXPILOT_CONFIG` or `--config`):
+
+```toml
+[defaults]
+session = "agents"
+redact_default = true
+fold_default = true
+
+[targets.homelab]
+host = "dev@100.64.0.10"
+ssh_options = ["-p", "2222"]
+session = "work"
+
+[[plugins]]
+name = "smart_reducer"
+command = "python3"
+args = ["plugins/examples/smart_reducer.py"]
+max_restarts = 3
+```
+
 Verify everything against isolated temporary `tmux` sockets:
 
 ```bash
 cargo clippy --workspace --lib --bins -- -D warnings
 cargo test --workspace
+python3 -m unittest discover -s plugins/tests -v
 ./target/release/muxpilot bench --iters 300
 ```
 
-### 2. Connect to an MCP Client
+### 3. Connect to an MCP Client
 
 **Claude Code (`~/.claude/settings.json`) / Cursor / Codex / Antigravity:**
 
@@ -228,9 +276,10 @@ See [`plugins/examples/`](plugins/examples/) for:
 1. **Zero-panic runtime discipline:** All workspace crates enforce `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::todo, clippy::unimplemented, clippy::dbg_macro)]` and compile with `panic = "unwind"` + `catch_unwind` containment.
 2. **Default-on secret redaction:** AWS, GitHub, OpenAI/Anthropic, Google, Slack, Bearer, URL-embedded passwords, PEM private keys, and `SECRET=`/`TOKEN=`/`PASSWORD=` assignments are masked before leaving the daemon.
 3. **SHA-256 approval-digest lock:** `approval_respond` (and `android_adb.py`'s `tap_locked`) checks the visible screen's SHA-256 digest before acting; any screen change rejects the stale approval.
-4. **Strict slot ownership:** Created panes are tagged with `@muxpilot_owner`. Human panes are never clobbered or killed; `borrow`ed panes are released with zero keys sent.
+4. **Strict slot ownership & persistence:** Created panes are tagged with `@muxpilot_owner`, `@muxpilot_slot`, and `@muxpilot_kind`. Human panes are never clobbered or killed; `borrow`ed panes are released with zero keys sent.
 5. **SSH option-injection defense:** `SshTarget::validate` rejects hosts starting with `-` or containing whitespace/control bytes, and all remote tmux arguments use strict POSIX single-quoting.
-6. **Hex-literal `send-keys -H`:** Literal text can never be misinterpreted as tmux key names like `C-c` or expanded by the local shell.
+6. **Web bridge hardening:** `muxpilot web` caps concurrent connections (`64`), validates `Origin` on `POST /api/*` (CSRF protection), and enforces constant-time bearer token checks.
+7. **Hex-literal `send-keys -H`:** Literal text can never be misinterpreted as tmux key names like `C-c` or expanded by the local shell.
 
 ---
 
@@ -239,6 +288,7 @@ See [`plugins/examples/`](plugins/examples/) for:
 - [x] **Phase 0–6:** Rust `tmux -C` engine, VT ring buffer, OSC 133 hooks, kernel PTY probe, slot safety, secret redaction, flight recorder, 14-tool MCP server, Python SDK, live `tmux 3.4` benchmark suite
 - [x] **Phase 7:** SSH `ControlMaster` remote targets, responsive `muxpilot web` tablet companion bridge, Android Termux notifier plugin, ARM64 cross-compile helper, GitHub Actions CI + Pages frontend
 - [x] **Phase 8:** Real-time **SSE streaming** (`GET /api/stream`) for `muxpilot web`, opt-in **`android_adb.py`** plugin with SHA-256 `tap_locked` + mocked unit tests, **macOS `proc_name` / `termios` `PlatformProbe`**, live **Python plugin crash → watchdog restart** test, and multi-platform **GitHub Release** workflow (`linux-x86_64`, `linux-arm64`, `darwin-arm64`)
+- [x] **v0.2.0:** SVG logo kit (`docs/assets/logo*.svg`), **`muxpilot doctor`**, **`muxpilot register`**, **`config.toml`** named targets/plugins, **slot rehydration across reconnects**, **post-Enter `accepted` verification**, exponential-backoff reconnect helper, web CSRF/connection-cap hardening, `scripts/install.sh`, and cross-OS **`ubuntu-24.04` + `macos-latest`** CI matrix
 - [ ] **Next:** Live `tmux 3.8+` native monitor (`set-hook -B` / `wait-for -E`) integration tests, `agent-grid` multi-pane layout helper, head-to-head external `tmux` MCP benchmarks
 
 ---

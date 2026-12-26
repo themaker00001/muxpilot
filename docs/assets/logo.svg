@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="muxpilot logo">
+  <title>muxpilot</title>
+  <!-- Outer rounded terminal chassis -->
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="#141618"/>
+  <!-- Subtle inner border -->
+  <rect x="13" y="13" width="102" height="102" rx="17" fill="none" stroke="#2B3038" stroke-width="2"/>
+
+  <!-- Left primary pane (agent / flight controller) -->
+  <rect x="22" y="24" width="44" height="80" rx="8" fill="#1F242B"/>
+  <!-- Crisp command prompt chevron '>' in signal vermilion -->
+  <path d="M35 50 L49 64 L35 78" fill="none" stroke="#C24E17" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Underscore cursor in warm bone -->
+  <rect x="46" y="79" width="12" height="5" rx="2.5" fill="#F5F2EB"/>
+
+  <!-- Top-right helper pane (active OSC 133 / live stream) -->
+  <rect x="74" y="24" width="32" height="36" rx="8" fill="#F5F2EB"/>
+  <!-- Pine-green live status dot -->
+  <circle cx="90" cy="42" r="7" fill="#1A6847"/>
+
+  <!-- Bottom-right helper pane (folded delta / trace lines) -->
+  <rect x="74" y="68" width="32" height="36" rx="8" fill="#1F242B"/>
+  <rect x="82" y="79" width="16" height="4" rx="2" fill="#F5F2EB" opacity="0.88"/>
+  <rect x="82" y="89" width="11" height="4" rx="2" fill="#C24E17"/>
+</svg>

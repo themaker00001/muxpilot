@@ -146,6 +146,12 @@ impl PaneBuffer {
         self.state.last_exit_code
     }
 
+    /// Monotonic counter incremented on every `OSC 133 ; C` (command started) marker.
+    #[must_use]
+    pub const fn osc133_started_count(&self) -> u64 {
+        self.state.osc133_started_count
+    }
+
     /// Monotonic counter incremented on every `OSC 133 ; D` (command finished) marker.
     ///
     /// Using this counter avoids missing fast commands that immediately emit
@@ -269,6 +275,7 @@ struct PerformerState {
     cursor_col: usize,
     alternate_screen: bool,
     osc133_state: Osc133State,
+    osc133_started_count: u64,
     osc133_finished_count: u64,
     last_exit_code: Option<i32>,
     title: Option<String>,
@@ -286,6 +293,7 @@ impl PerformerState {
             cursor_col: 0,
             alternate_screen: false,
             osc133_state: Osc133State::Unknown,
+            osc133_started_count: 0,
             osc133_finished_count: 0,
             last_exit_code: None,
             title: None,
@@ -359,6 +367,7 @@ impl PerformerState {
             }
             "C" => {
                 self.osc133_state = Osc133State::Running;
+                self.osc133_started_count = self.osc133_started_count.saturating_add(1);
                 self.pending_events.push(Osc133Event::CommandStart {
                     line_seq: self.next_seq,
                     timestamp_ms: ts,

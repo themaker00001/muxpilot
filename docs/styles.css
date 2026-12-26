@@ -90,6 +90,13 @@ code, pre, .mono {
   border-radius: 4px;
 }
 
+.brand-logo {
+  display: block;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
 .nav {
   display: flex;
   flex-wrap: wrap;

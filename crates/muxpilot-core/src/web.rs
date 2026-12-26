@@ -37,12 +37,19 @@ pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), Cor
     info!(addr = %local_addr, "muxpilot tablet companion bridge listening");
 
     let token = Arc::new(cfg.token);
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(64));
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            warn!("muxpilot web max concurrent connections reached; dropping connection");
+            drop(stream);
+            continue;
+        };
         let eng = engine.clone();
         let tok = Arc::clone(&token);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_connection(stream, eng, tok).await {
                 warn!(error = %e, "web connection error");
             }
@@ -51,6 +58,26 @@ pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), Cor
 }
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
+
+fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let origin_host = stripped.split('/').next().unwrap_or("");
+    if let Some(h) = host_header
+        && origin_host.eq_ignore_ascii_case(h.trim())
+    {
+        return true;
+    }
+    origin_host.starts_with("127.0.0.1")
+        || origin_host.starts_with("localhost")
+        || origin_host.starts_with("[::1]")
+}
 
 async fn handle_connection(
     mut stream: TcpStream,
@@ -124,6 +151,16 @@ async fn handle_connection(
     // Public tablet UI shell.
     if method == "GET" && (path == "/" || path == "/index.html") {
         write_response(&mut stream, "200 OK", "text/html; charset=utf-8", TABLET_UI_HTML).await?;
+        return Ok(());
+    }
+
+    // Reject cross-site POST requests via Origin header check (CSRF defense).
+    if method == "POST"
+        && path.starts_with("/api/")
+        && let Some(origin) = headers.get("origin")
+        && !is_allowed_origin(origin, headers.get("host").map(String::as_str))
+    {
+        write_response(&mut stream, "403 Forbidden", "application/json", r#"{"error":"cross-origin request blocked"}"#).await?;
         return Ok(());
     }
 

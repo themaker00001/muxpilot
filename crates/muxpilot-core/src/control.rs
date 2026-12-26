@@ -214,6 +214,45 @@ pub struct ControlModeClient {
 }
 
 impl ControlModeClient {
+    /// Connect to `tmux -C` with bounded exponential backoff (for transient SSH/restart blips).
+    pub async fn connect_with_backoff(
+        cfg: ControlConfig,
+        trace: FlightRecorder,
+        max_attempts: u32,
+        base_delay: Duration,
+    ) -> Result<Self, CoreError> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match Self::connect(cfg.clone(), trace.clone()).await {
+                Ok(client) => return Ok(client),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt.saturating_add(1) < attempts {
+                        let factor = 1u32.checked_shl(attempt.min(6)).unwrap_or(64);
+                        let sleep_dur = base_delay.saturating_mul(factor).min(Duration::from_secs(10));
+                        trace.record(
+                            "reconnect_backoff",
+                            None,
+                            serde_json::json!({
+                                "attempt": attempt.saturating_add(1),
+                                "delay_ms": u64::try_from(sleep_dur.as_millis()).unwrap_or(u64::MAX),
+                            }),
+                        );
+                        tokio::time::sleep(sleep_dur).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| CoreError::Transport("reconnect exhausted".to_owned())))
+    }
+
+    /// True if the underlying control-mode writer channel is still open.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        !self.cmd_tx.is_closed()
+    }
+
     /// Probe `tmux -V`, ensure the target session exists, and attach in control mode.
     pub async fn connect(cfg: ControlConfig, trace: FlightRecorder) -> Result<Self, CoreError> {
         let version = probe_tmux_version(&cfg.socket).await?;

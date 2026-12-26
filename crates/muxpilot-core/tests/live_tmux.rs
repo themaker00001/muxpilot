@@ -75,6 +75,7 @@ async fn live_control_mode_exec_exit_code_and_redaction() {
         .await
         .expect("exec 1");
     assert!(!r1.timed_out, "exec 1 timed out: {r1:?}");
+    assert!(r1.accepted, "expected accepted=true: {r1:?}");
     assert_eq!(r1.completed_by, "osc133", "expected osc133 completion: {r1:?}");
     assert_eq!(r1.exit_code, Some(0), "expected exit 0: {r1:?}");
     assert!(r1.read.text.contains("hello-muxpilot"), "output: {}", r1.read.text);
@@ -115,9 +116,19 @@ async fn live_control_mode_exec_exit_code_and_redaction() {
     assert_eq!(r3.completed_by, "osc133");
     assert_eq!(r3.exit_code, Some(42));
 
+    let original_pane_id = r1.pane_id.clone();
+
     // Graceful detach keeps the underlying tmux session alive.
     engine.shutdown().await;
     tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Starting a second engine with the same owner_id rehydrates slot 1 automatically.
+    let engine2 = MuxPilotEngine::start(srv.config()).await.expect("restart engine");
+    let slots = engine2.list_slots().await;
+    assert_eq!(slots.len(), 1, "expected slot 1 rehydrated: {slots:?}");
+    assert_eq!(slots[0].pane_id, original_pane_id);
+    engine2.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
     let status = Command::new("tmux")
         .arg("-S")
         .arg(&srv.sock)

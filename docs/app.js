@@ -411,20 +411,21 @@ Do you want to proceed? [y/N]`;
       note: "Omit --advanced and --plugin for the leanest 14-tool default MCP surface.",
     },
     cli: {
-      title: "Build from source & run direct CLI commands",
-      code: `git clone https://github.com/themaker00001/muxpilot.git
-cd muxpilot
-cargo build --release
+      title: "One-line install, doctor, self-register & CLI (v0.2.0)",
+      code: `# Prebuilt release binary with SHA-256 verification
+curl -fsSL https://raw.githubusercontent.com/themaker00001/muxpilot/main/scripts/install.sh | bash
 
-# Inspect tmux version & detected capabilities
-./target/release/muxpilot info
+# Verify tmux, ssh, python3, optional adb, and config.toml
+muxpilot doctor
 
-# Execute a bare command in slot 1 (OSC 133 exit code + folding + redaction)
-./target/release/muxpilot exec --slot 1 "cargo test"
+# Auto-register with Claude Code, Cursor, Codex, or Antigravity (.bak backup created)
+muxpilot register --client claude
 
-# Reproduce the tmux 3.4 benchmark suite
-./target/release/muxpilot bench --iters 300`,
-      note: "Runs strictly against your chosen session or isolated --socket-path.",
+# Run commands locally or via a named target in ~/.config/muxpilot/config.toml
+muxpilot exec --slot 1 "cargo test"
+muxpilot --target homelab info
+muxpilot bench --iters 300`,
+      note: "Slots rehydrate automatically across reconnects via @muxpilot_owner / @muxpilot_slot pane options.",
     },
     ssh: {
       title: "Remote Linux server or Android Termux over SSH ControlMaster",

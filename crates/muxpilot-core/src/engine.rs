@@ -164,6 +164,8 @@ pub struct ExecResult {
     pub exit_code: Option<i32>,
     /// True if execution exceeded `timeout_ms`.
     pub timed_out: bool,
+    /// True if post-Enter verification confirmed the command started (OSC 133 C/D, cursor advance, or output).
+    pub accepted: bool,
     /// Elapsed wall time in milliseconds.
     pub duration_ms: u64,
     /// Read result (folded/redacted according to request).
@@ -354,7 +356,7 @@ impl MuxPilotEngine {
             }
         });
 
-        Ok(Self {
+        let engine = Self {
             cfg,
             client,
             buffers,
@@ -364,7 +366,9 @@ impl MuxPilotEngine {
             trace,
             plugin_host,
             output_notify,
-        })
+        };
+        let _ = engine.rehydrate_slots().await;
+        Ok(engine)
     }
 
     /// Borrow a reference to the underlying control-mode client (e.g. for benchmarks).
@@ -581,18 +585,28 @@ impl MuxPilotEngine {
             self.client.execute_raw(&cmd).await?.trim().to_owned()
         };
 
-        // Stamp session ownership so unowned user panes are never touched.
-        let _ = self
-            .client
-            .execute_raw(&format_command(&[
-                "set-option",
-                "-p",
-                "-t",
-                &pane_id,
-                "@muxpilot_owner",
-                &self.cfg.owner_id,
-            ]))
-            .await;
+        // Stamp session ownership + slot metadata so reconnects rehydrate the exact same slots.
+        let kind = if req.window {
+            SlotKind::Window
+        } else {
+            SlotKind::Split
+        };
+        let kind_str = match kind {
+            SlotKind::Split => "split",
+            SlotKind::Window => "window",
+            SlotKind::Borrowed => "borrowed",
+        };
+        let slot_str = slot_num.to_string();
+        for (opt, val) in [
+            ("@muxpilot_owner", self.cfg.owner_id.as_str()),
+            ("@muxpilot_slot", slot_str.as_str()),
+            ("@muxpilot_kind", kind_str),
+        ] {
+            let _ = self
+                .client
+                .execute_raw(&format_command(&["set-option", "-p", "-t", &pane_id, opt, val]))
+                .await;
+        }
 
         let title = req
             .label
@@ -604,11 +618,6 @@ impl MuxPilotEngine {
             .await;
 
         self.ensure_buffer_seeded(&pane_id).await?;
-        let kind = if req.window {
-            SlotKind::Window
-        } else {
-            SlotKind::Split
-        };
         let hooked = self.install_osc133_hooks(&pane_id).await;
 
         self.slots.lock().await.insert(
@@ -794,8 +803,10 @@ impl MuxPilotEngine {
         let mut timed_out = false;
         let mut prev_cursor = start_cursor;
 
-        // Snapshot monotonic OSC 133 completion counter before sending the command.
+        // Snapshot monotonic OSC 133 start/completion counters before sending the command.
+        let start_started_count = self.pane_started_count_snapshot(&pane_id).await;
         let start_finish_count = self.pane_finish_count_snapshot(&pane_id).await;
+        let mut accepted = false;
 
         loop {
             let now = Instant::now();
@@ -808,14 +819,20 @@ impl MuxPilotEngine {
             let cur_cursor = self.pane_cursor(&pane_id).await;
             if cur_cursor > prev_cursor {
                 saw_output = true;
+                accepted = true;
                 last_change = now;
                 prev_cursor = cur_cursor;
+            }
+
+            if !accepted && self.pane_started_count_snapshot(&pane_id).await > start_started_count {
+                accepted = true;
             }
 
             // Layer 1: Race-free OSC 133 completion marker with exact exit code.
             let (cur_finish_count, cur_exit, tail_text) =
                 self.pane_progress_snapshot(&pane_id, start_cursor).await;
             if cur_finish_count > start_finish_count {
+                accepted = true;
                 completed_by = "osc133";
                 exit_code = cur_exit;
                 break;
@@ -825,6 +842,7 @@ impl MuxPilotEngine {
             if let Some(ref re) = pattern_re
                 && re.is_match(&tail_text)
             {
+                accepted = true;
                 completed_by = "pattern";
                 break;
             }
@@ -832,6 +850,7 @@ impl MuxPilotEngine {
                 && let Some(ref lit) = req.until_pattern
                 && tail_text.contains(lit)
             {
+                accepted = true;
                 completed_by = "pattern";
                 break;
             }
@@ -876,6 +895,7 @@ impl MuxPilotEngine {
                 "completed_by": completed_by,
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "accepted": accepted,
                 "duration_ms": duration_ms,
                 "raw_lines": read.raw_line_count,
             }),
@@ -888,6 +908,7 @@ impl MuxPilotEngine {
             completed_by: completed_by.to_owned(),
             exit_code,
             timed_out,
+            accepted,
             duration_ms,
             read,
         })
@@ -1196,14 +1217,21 @@ impl MuxPilotEngine {
     }
 
     async fn install_osc133_hooks(&self, pane_id: &str) -> bool {
-        let Ok(info) = self.fetch_pane_info(pane_id).await else {
-            return false;
-        };
-        let Some(snippet) = osc133_setup_for_shell(&info.foreground_cmd) else {
-            return false;
-        };
-        // Wait briefly for initial shell prompt before injecting the silent hook init.
+        // Wait for shell readiness FIRST so transient .bashrc/.zshrc startup subprocesses
+        // (like dircolors/lesspipe/uname) don't cause us to skip hook installation.
         let _ = self.wait_for_shell_ready(pane_id, Duration::from_secs(5)).await;
+        let deadline_shell = Instant::now() + Duration::from_secs(2);
+        let snippet = loop {
+            if let Ok(info) = self.fetch_pane_info(pane_id).await
+                && let Some(s) = osc133_setup_for_shell(&info.foreground_cmd)
+            {
+                break s;
+            }
+            if Instant::now() >= deadline_shell {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        };
         let init_line = format!(" {snippet}; clear");
         if self
             .client
@@ -1277,6 +1305,98 @@ impl MuxPilotEngine {
             .await
             .get(pane_id)
             .map_or(muxpilot_vt::Osc133State::Unknown, PaneBuffer::osc133_state)
+    }
+
+    /// Rehydrate slots tagged with this engine's `@muxpilot_owner` and `@muxpilot_slot`.
+    pub async fn rehydrate_slots(&self) -> Result<usize, CoreError> {
+        let fmt = "#{pane_id}\t#{@muxpilot_owner}\t#{@muxpilot_slot}\t#{@muxpilot_kind}\t#{pane_dead}";
+        let cmd = format_command(&["list-panes", "-s", "-t", &self.cfg.session, "-F", fmt]);
+        let raw = self.client.execute_raw(&cmd).await?;
+        let mut recovered = 0usize;
+
+        for line in raw.lines() {
+            let mut parts = line.split('\t');
+            let Some(pane_id) = parts.next().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let owner = parts.next().unwrap_or("");
+            let slot_str = parts.next().unwrap_or("");
+            let kind_str = parts.next().unwrap_or("split");
+            let is_dead = parts.next().unwrap_or("0") == "1";
+
+            if is_dead || owner != self.cfg.owner_id {
+                continue;
+            }
+            let Ok(slot_num) = slot_str.parse::<u32>() else {
+                continue;
+            };
+            let kind = match kind_str {
+                "window" => SlotKind::Window,
+                "borrowed" => SlotKind::Borrowed,
+                _ => SlotKind::Split,
+            };
+
+            let mut slots_g = self.slots.lock().await;
+            if slots_g.contains_key(&slot_num) {
+                continue;
+            }
+            slots_g.insert(
+                slot_num,
+                SlotRecord {
+                    pane_id: pane_id.to_owned(),
+                    kind,
+                    label: None,
+                    hooked: false,
+                },
+            );
+            drop(slots_g);
+            let _ = self.ensure_buffer_seeded(pane_id).await;
+            recovered = recovered.saturating_add(1);
+        }
+
+        if recovered > 0 {
+            self.trace.record(
+                "slots_rehydrated",
+                None,
+                serde_json::json!({ "count": recovered, "owner": self.cfg.owner_id }),
+            );
+        }
+        Ok(recovered)
+    }
+
+    /// Re-capture all open slots into their VT ring buffers after a reconnect.
+    pub async fn resync_all_slots(&self) -> Result<usize, CoreError> {
+        let pane_ids: Vec<String> = self
+            .slots
+            .lock()
+            .await
+            .values()
+            .map(|r| r.pane_id.clone())
+            .collect();
+        let mut count = 0usize;
+        for pid in pane_ids {
+            if let Ok(snap) = self
+                .client
+                .execute_raw(&build_capture_pane(&pid, Some(-2000), None, true, false))
+                .await
+            {
+                let mut bufs = self.buffers.lock().await;
+                let entry = bufs
+                    .entry(pid)
+                    .or_insert_with(|| PaneBuffer::new(self.cfg.max_pane_lines));
+                entry.resync_snapshot(&snap);
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    async fn pane_started_count_snapshot(&self, pane_id: &str) -> u64 {
+        self.buffers
+            .lock()
+            .await
+            .get(pane_id)
+            .map_or(0, PaneBuffer::osc133_started_count)
     }
 
     async fn pane_finish_count_snapshot(&self, pane_id: &str) -> u64 {

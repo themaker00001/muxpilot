@@ -8,16 +8,24 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install tmux
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting / strict zero-panic clippy
+      - name: Check strict zero-panic clippy
         run: cargo clippy --workspace --lib --bins -- -D warnings
       - name: Run unit, proptest, and live tmux tests
         run: cargo test --workspace
@@ -26,4 +34,5 @@ jobs:
       - name: Build release binary
         run: cargo build --release
       - name: Run live tmux benchmark smoke check
+        if: runner.os == 'Linux'
         run: ./target/release/muxpilot bench --iters 100

@@ -1,9 +1,9 @@
 //! `muxpilot` CLI, MCP stdio server, and live `tmux` benchmark suite.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use muxpilot_core::{
-    EngineConfig, ExecRequest, MuxPilotEngine, OpenSlotRequest, PluginSpec, SshTarget, TmuxSocket,
-    WebConfig, serve_web,
+    EngineConfig, ExecRequest, McpClient, MuxPilotEngine, OpenSlotRequest, PluginSpec, SshTarget,
+    TmuxSocket, WebConfig, default_config_path, load_config, register_mcp_entry, serve_web,
 };
 use muxpilot_mcp::{McpOptions, serve_stdio};
 use muxpilot_vt::{fold_lines, redact_secrets};
@@ -13,6 +13,25 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ClientArg {
+    Claude,
+    Cursor,
+    Codex,
+    Antigravity,
+}
+
+impl From<ClientArg> for McpClient {
+    fn from(value: ClientArg) -> Self {
+        match value {
+            ClientArg::Claude => Self::Claude,
+            ClientArg::Cursor => Self::Cursor,
+            ClientArg::Codex => Self::Codex,
+            ClientArg::Antigravity => Self::Antigravity,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "muxpilot", version, about = "Native tmux -C agent engine (Rust core + Python plugins)")]
@@ -28,6 +47,14 @@ struct Cli {
     /// Named tmux socket (`tmux -L <name>`).
     #[arg(long, global = true)]
     socket_name: Option<String>,
+
+    /// Named target defined under `[targets.<name>]` in `~/.config/muxpilot/config.toml`.
+    #[arg(long, global = true)]
+    target: Option<String>,
+
+    /// Override path to `config.toml`.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     /// Remote SSH target using `ControlMaster` multiplexing (e.g. `user@host` or Termux `u0_a123@phone`).
     #[arg(long, global = true)]
@@ -59,6 +86,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Run environment diagnostics (`tmux`, `ssh`, `python3`, `adb`, config).
+    Doctor,
+    /// Safely register `muxpilot` in an MCP client config (creates a `.bak` backup).
+    Register {
+        /// MCP client config to update.
+        #[arg(long, value_enum, default_value_t = ClientArg::Claude)]
+        client: ClientArg,
+        /// Write to project-local config (e.g. `.mcp.json`) instead of user global config.
+        #[arg(long)]
+        project: bool,
+        /// Enable `--advanced` (`tmux_raw`, `plugin_call`) in the registered args.
+        #[arg(long)]
+        advanced: bool,
+        /// Print resulting JSON without modifying files.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run as an MCP stdio JSON-RPC 2.0 server.
     Mcp {
         /// Expose opt-in advanced tools (`tmux_raw`, `plugin_call`).
@@ -68,7 +112,7 @@ enum Commands {
         #[arg(long = "plugin")]
         plugins: Vec<String>,
     },
-    /// Run the responsive HTTP tablet companion UI & REST API bridge.
+    /// Run the responsive HTTP tablet companion UI & REST/SSE API bridge.
     Web {
         /// Listen address (defaults to loopback for safety).
         #[arg(long, default_value = "127.0.0.1:7878")]
@@ -131,25 +175,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let ssh = cli.ssh_host.map(|host| SshTarget {
+    let cfg_path = cli.config.clone().unwrap_or_else(default_config_path);
+    let file_cfg = load_config(&cfg_path)?;
+
+    let mut session = cli.session;
+    if session == "muxpilot"
+        && let Some(ref s) = file_cfg.session
+    {
+        session = s.clone();
+    }
+    let mut socket_name = cli.socket_name;
+    let mut ssh = cli.ssh_host.map(|host| SshTarget {
         host,
         options: cli.ssh_opts,
         control_dir: None,
     });
+
+    if let Some(ref target_name) = cli.target {
+        let named = file_cfg
+            .targets
+            .get(target_name)
+            .ok_or_else(|| format!("unknown target '{target_name}' in {}", cfg_path.display()))?;
+        ssh = Some(named.to_ssh_target()?);
+        if let Some(ref s) = named.session {
+            session = s.clone();
+        }
+        if socket_name.is_none() {
+            socket_name = named.socket_name.clone();
+        }
+    }
+
     let base_cfg = EngineConfig {
         socket: TmuxSocket {
             socket_path: cli.socket_path,
-            socket_name: cli.socket_name,
+            socket_name,
             ssh,
         },
-        session: cli.session,
+        session,
         read_only: cli.read_only,
-        allow_native_ids: cli.allow_native_ids,
+        allow_native_ids: cli.allow_native_ids || file_cfg.allow_native_ids.unwrap_or(false),
+        redact_default: file_cfg.redact_default.unwrap_or(true),
+        fold_default: file_cfg.fold_default.unwrap_or(true),
         plugin_socket: cli.plugin_socket,
         ..EngineConfig::default()
     };
 
     match cli.cmd {
+        Commands::Doctor => {
+            run_doctor(&cfg_path, &file_cfg).await;
+        }
+        Commands::Register {
+            client,
+            project,
+            advanced,
+            dry_run,
+        } => {
+            let mcp_client: McpClient = client.into();
+            let target_path = mcp_client.config_path(project);
+            let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("muxpilot"));
+            let result = register_mcp_entry(&target_path, &bin_path, advanced, dry_run)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "path": target_path,
+                    "dry_run": dry_run,
+                    "config": result,
+                }))?
+            );
+        }
         Commands::Bench { iters, json_out } => {
             run_benchmarks(iters, json_out).await?;
         }
@@ -163,6 +256,11 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Mcp { advanced, plugins } => {
             let engine = MuxPilotEngine::start(base_cfg).await?;
+            for spec in file_cfg.plugins {
+                if !spec.name.is_empty() && engine.spawn_plugin(spec).await.is_err() {
+                    // Best-effort auto-start for config-declared plugins.
+                }
+            }
             for entry in plugins {
                 if let Some((name, script)) = entry.split_once(':') {
                     engine
@@ -420,6 +518,53 @@ async fn run_benchmarks(iters: usize, json_out: Option<PathBuf>) -> Result<(), B
         .await;
 
     Ok(())
+}
+
+async fn run_doctor(cfg_path: &PathBuf, file_cfg: &muxpilot_core::MuxPilotConfig) {
+    let tmux_ver = probe_cmd("tmux", &["-V"]).await;
+    let ssh_ver = probe_cmd("ssh", &["-V"]).await;
+    let py_ver = probe_cmd("python3", &["--version"]).await;
+    let adb_ver = probe_cmd("adb", &["version"]).await;
+
+    let report = json!({
+        "muxpilot_version": env!("CARGO_PKG_VERSION"),
+        "config": {
+            "path": cfg_path,
+            "exists": cfg_path.exists(),
+            "targets": file_cfg.targets.keys().collect::<Vec<_>>(),
+            "plugins": file_cfg.plugins.len(),
+        },
+        "checks": {
+            "tmux": check_entry(tmux_ver, "Install tmux 3.2+ (e.g. apt install tmux / brew install tmux / pkg install tmux)"),
+            "ssh": check_entry(ssh_ver, "Install openssh-client for --ssh-host remote targets"),
+            "python3": check_entry(py_ver, "Install Python 3.10+ to run out-of-process plugins"),
+            "adb": check_entry(adb_ver, "Optional: install android-tools for plugins/examples/android_adb.py"),
+        }
+    });
+
+    if let Ok(pretty) = serde_json::to_string_pretty(&report) {
+        println!("{pretty}");
+    }
+}
+
+async fn probe_cmd(bin: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(bin).args(args).output().await.ok()?;
+    if !out.status.success() && out.stderr.is_empty() {
+        return None;
+    }
+    let text = if out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    text.lines().next().map(|l| l.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn check_entry(version: Option<String>, hint: &str) -> serde_json::Value {
+    match version {
+        Some(v) => json!({ "ok": true, "version": v }),
+        None => json!({ "ok": false, "hint": hint }),
+    }
 }
 
 fn percentile(sorted: &[u64], pct: usize) -> u64 {
