@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: muxpilot-linux-x86_64
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            asset: muxpilot-linux-arm64
+            cross: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: muxpilot-darwin-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install ARM64 cross linker
+        if: matrix.cross == true
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build stripped release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package binary & checksum
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/muxpilot" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+          (cd dist && (sha256sum "${{ matrix.asset }}" || shasum -a 256 "${{ matrix.asset }}") > "${{ matrix.asset }}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

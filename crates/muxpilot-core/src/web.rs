@@ -145,6 +145,13 @@ async fn handle_connection(
     }
 
     let slot = qparams.get("slot").and_then(|s| s.parse::<u32>().ok());
+    if method == "GET" && path == "/api/stream" {
+        let fold = qparams.get("fold").map(|s| s != "false");
+        let redact = qparams.get("redact").map(|s| s != "false");
+        stream_sse(&mut stream, &engine, slot, fold, redact).await?;
+        return Ok(());
+    }
+
     let (status, payload): (&str, Result<Value, CoreError>) = match (method, path) {
         ("GET", "/api/info") => ("200 OK", Ok(json!(engine.server_info().await))),
         ("GET", "/api/panes") => ("200 OK", engine.list_panes().await.map(|v| json!(v))),
@@ -297,6 +304,94 @@ async fn write_response(
     stream.flush().await
 }
 
+async fn stream_sse(
+    stream: &mut TcpStream,
+    engine: &MuxPilotEngine,
+    slot: Option<u32>,
+    fold: Option<bool>,
+    redact: Option<bool>,
+) -> Result<(), CoreError> {
+    let head = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-store\r\n",
+        "Connection: keep-alive\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "X-Content-Type-Options: nosniff\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut rx = engine.subscribe_output();
+    let mut last_cursor: Option<u64> = None;
+
+    // Emit initial snapshot immediately if the slot is already open.
+    if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await {
+        last_cursor = Some(rd.cursor);
+        let st = engine.pane_state(slot, None).await.ok();
+        let data = json!({ "read": rd, "state": st });
+        write_sse_event(stream, "pane", &data).await?;
+    } else {
+        write_sse_event(
+            stream,
+            "waiting",
+            &json!({ "slot": slot.unwrap_or(1), "message": "slot not open yet" }),
+        )
+        .await?;
+    }
+
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+            Ok(Ok(_pane_id)) => {
+                // Coalesce bursty output chunks slightly so mobile browsers stay snappy.
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                while rx.try_recv().is_ok() {}
+                if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await
+                    && last_cursor != Some(rd.cursor)
+                {
+                    last_cursor = Some(rd.cursor);
+                    let st = engine.pane_state(slot, None).await.ok();
+                    let data = json!({ "read": rd, "state": st });
+                    if write_sse_event(stream, "pane", &data).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await {
+                    last_cursor = Some(rd.cursor);
+                    let st = engine.pane_state(slot, None).await.ok();
+                    let data = json!({ "read": rd, "state": st });
+                    if write_sse_event(stream, "pane", &data).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Err(_) => {
+                // Heartbeat keeps proxies/tablets from closing idle SSE streams.
+                if stream.write_all(b": keepalive\n\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_sse_event(
+    stream: &mut TcpStream,
+    event: &str,
+    payload: &Value,
+) -> std::io::Result<()> {
+    let json_text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    let frame = format!("event: {event}\ndata: {json_text}\n\n");
+    stream.write_all(frame.as_bytes()).await?;
+    stream.flush().await
+}
+
 fn find_double_crlf(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -389,27 +484,50 @@ const TABLET_UI_HTML: &str = r#"<!doctype html>
 <script>
 const $=id=>document.getElementById(id);
 let lastDigest=null;
+let es=null;
 function hdr(){const t=$("token").value.trim();return t?{"Authorization":"Bearer "+t,"Content-Type":"application/json"}:{"Content-Type":"application/json"};}
 async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{...hdr(),...(opt.headers||{})}});const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j;}
+function renderRead(rd,st){
+  $("out").textContent=rd.text||"(empty)";
+  const f=rd.fold_stats;
+  const sem=st&&st.semantic?` · state=${st.semantic.kind}`:"";
+  $("stats").textContent=`cursor=${rd.cursor}${sem} · redacted=${rd.redacted_count}`+(f?` · fold=${f.reduction_ratio.toFixed(2)}x (${f.approx_raw_tokens}→${f.approx_folded_tokens} tok)`:"");
+}
 async function refresh(){
   try{
     const slot=$("slot").value;
     const info=await api("/api/info");
     $("status").textContent=`tmux ${info.tmux_version} · session ${info.session} · ${info.open_slots} open slot(s)`;
     const rd=await api(`/api/read?slot=${slot}&fold=true&redact=true`);
-    $("out").textContent=rd.text||"(empty)";
-    const st=rd.fold_stats;
-    $("stats").textContent=`cursor=${rd.cursor} · redacted=${rd.redacted_count}`+(st?` · fold=${st.reduction_ratio.toFixed(2)}x (${st.approx_raw_tokens}→${st.approx_folded_tokens} tok)`:"");
+    renderRead(rd,null);
   }catch(e){$("status").textContent=e.message;}
 }
-$("refresh").onclick=refresh;
-$("run").onclick=async()=>{const c=$("cmd").value.trim();if(!c)return;try{const r=await api("/api/exec",{method:"POST",body:JSON.stringify({slot:+$("slot").value,command:c})});$("out").textContent=r.read.text||"(no output)";$("stats").textContent=`completed_by=${r.completed_by} · exit=${r.exit_code} · ${r.duration_ms}ms`;$("cmd").value="";}catch(e){$("stats").textContent=e.message;}};
+function connectStream(){
+  if(es){es.close();es=null;}
+  const slot=$("slot").value;
+  const tok=$("token").value.trim();
+  const q=new URLSearchParams({slot,fold:"true",redact:"true"});
+  if(tok)q.set("token",tok);
+  es=new EventSource(`/api/stream?${q.toString()}`);
+  es.addEventListener("pane",ev=>{
+    try{const d=JSON.parse(ev.data);renderRead(d.read,d.state);$("status").textContent=`live SSE · slot ${slot}`+(d.state&&d.state.semantic?` · ${d.state.semantic.kind}`:"");}catch{}
+  });
+  es.addEventListener("waiting",ev=>{
+    try{const d=JSON.parse(ev.data);$("status").textContent=`live SSE · waiting for slot ${d.slot}`;}catch{}
+  });
+  es.onerror=()=>{$("status").textContent="SSE reconnecting…";};
+}
+$("slot").onchange=()=>{refresh();connectStream();};
+$("token").onchange=()=>{refresh();connectStream();};
+$("refresh").onclick=()=>{refresh();connectStream();};
+$("run").onclick=async()=>{const c=$("cmd").value.trim();if(!c)return;try{const r=await api("/api/exec",{method:"POST",body:JSON.stringify({slot:+$("slot").value,command:c})});renderRead(r.read,null);$("stats").textContent=`completed_by=${r.completed_by} · exit=${r.exit_code} · ${r.duration_ms}ms`;$("cmd").value="";connectStream();}catch(e){$("stats").textContent=e.message;}};
 $("interrupt").onclick=async()=>{try{await api("/api/send",{method:"POST",body:JSON.stringify({slot:+$("slot").value,keys:"C-c",literal:false})});refresh();}catch(e){$("stats").textContent=e.message;}};
 $("inspect").onclick=async()=>{try{const r=await api(`/api/approval/inspect?slot=${$("slot").value}`);lastDigest=r.digest;$("digest").textContent=`SHA-256: ${r.digest} (${r.semantic.kind})`;$("approve").disabled=false;$("deny").disabled=false;}catch(e){$("digest").textContent=e.message;}};
 async function respond(decision){if(!lastDigest)return;try{await api("/api/approval/respond",{method:"POST",body:JSON.stringify({slot:+$("slot").value,digest:lastDigest,decision})});$("digest").textContent=`Sent ${decision} (digest matched).`;lastDigest=null;$("approve").disabled=true;$("deny").disabled=true;refresh();}catch(e){$("digest").textContent="Rejected: "+e.message;}}
 $("approve").onclick=()=>respond("approve_once");
 $("deny").onclick=()=>respond("deny");
 refresh();
+connectStream();
 </script>
 </body>
 </html>

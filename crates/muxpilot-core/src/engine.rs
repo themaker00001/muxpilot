@@ -379,6 +379,12 @@ impl MuxPilotEngine {
         &self.trace
     }
 
+    /// Subscribe to pane output notifications (emits `pane_id` whenever `%output` arrives).
+    #[must_use]
+    pub fn subscribe_output(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.output_notify.subscribe()
+    }
+
     /// Register and spawn an out-of-process plugin.
     pub async fn spawn_plugin(&self, spec: PluginSpec) -> Result<(), CoreError> {
         let host = self

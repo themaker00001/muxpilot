@@ -255,3 +255,153 @@ async fn live_python_plugin_rpc_and_crash_isolation() {
     engine.shutdown().await;
     srv.kill().await;
 }
+
+#[tokio::test]
+async fn live_plugin_crash_watchdog_restart_and_web_sse() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let srv = IsolatedServer::new("it-resilience");
+    let plugin_sock = srv._dir.path().join("resilience-plugins.sock");
+    let sdk_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/python-sdk")
+        .canonicalize()
+        .expect("canonicalize sdk_dir");
+    let crash_script = srv._dir.path().join("crashy.py");
+    let py_code = [
+        "import asyncio, os, sys".to_owned(),
+        format!("sys.path.insert(0, r\"{}\")", sdk_dir.display()),
+        "from muxpilot_sdk import MuxPilotPlugin".to_owned(),
+        "p = MuxPilotPlugin(name='crashy')".to_owned(),
+        "@p.method('ping')".to_owned(),
+        "def ping(_):".to_owned(),
+        "    return {'pid': os.getpid()}".to_owned(),
+        "@p.method('boom')".to_owned(),
+        "def boom(_):".to_owned(),
+        "    os._exit(2)".to_owned(),
+        "asyncio.run(p.run())".to_owned(),
+    ]
+    .join("\n");
+    std::fs::write(&crash_script, py_code).expect("write crashy.py");
+
+    let mut cfg = srv.config();
+    cfg.plugin_socket = Some(plugin_sock);
+    let engine = MuxPilotEngine::start(cfg).await.expect("start engine");
+
+    engine
+        .spawn_plugin(PluginSpec {
+            name: "crashy".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![crash_script.to_string_lossy().into_owned()],
+            max_restarts: 2,
+        })
+        .await
+        .expect("spawn crashy");
+
+    // Wait for initial connection.
+    let mut connected = false;
+    for _ in 0..40 {
+        if engine.server_info().await.plugins.iter().any(|p| p.name == "crashy" && p.connected) {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(connected, "crashy plugin failed to connect");
+
+    let first_pid = engine
+        .call_plugin("crashy", "ping", serde_json::json!({}), 3_000)
+        .await
+        .expect("first ping")["pid"]
+        .as_u64()
+        .expect("pid");
+
+    // Trigger hard os._exit(2) crash — call must fail cleanly without panicking daemon.
+    let boom_res = engine
+        .call_plugin("crashy", "boom", serde_json::json!({}), 3_000)
+        .await;
+    assert!(boom_res.is_err(), "crashing plugin RPC must return Err");
+
+    // Watchdog must restart crashy automatically with a new PID.
+    let mut restarted = false;
+    for _ in 0..60 {
+        let info = engine.server_info().await;
+        if let Some(st) = info.plugins.iter().find(|p| p.name == "crashy")
+            && st.connected
+            && st.restarts >= 1
+        {
+            restarted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(restarted, "watchdog did not restart crashed plugin");
+
+    let second_pid = engine
+        .call_plugin("crashy", "ping", serde_json::json!({}), 3_000)
+        .await
+        .expect("second ping")["pid"]
+        .as_u64()
+        .expect("pid2");
+    assert_ne!(first_pid, second_pid, "restarted plugin must have a new PID");
+
+    // Verify SSE endpoint pushes live output over text/event-stream.
+    let _ = engine
+        .exec(ExecRequest {
+            slot: Some(1),
+            pane_id: None,
+            command: "echo sse-initial-ok".to_owned(),
+            timeout_ms: Some(10_000),
+            until_pattern: None,
+            quiescence_ms: Some(400),
+            fold: Some(true),
+            redact: Some(true),
+        })
+        .await
+        .expect("seed slot 1");
+
+    // Pick a free loopback port.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+    let addr = probe_listener.local_addr().expect("local_addr");
+    drop(probe_listener);
+
+    let web_engine = engine.clone();
+    let web_task = tokio::spawn(async move {
+        let _ = muxpilot_core::serve_web(
+            web_engine,
+            muxpilot_core::WebConfig {
+                bind: addr,
+                token: Some("sse-tok".to_owned()),
+            },
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut conn = TcpStream::connect(addr).await.expect("connect web");
+    let req = format!(
+        "GET /api/stream?slot=1&token=sse-tok HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    conn.write_all(req.as_bytes()).await.expect("write req");
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut buf = vec![0u8; 4096];
+    while tokio::time::Instant::now() < deadline && !collected.contains("sse-initial-ok") {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, conn.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => collected.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => break,
+        }
+    }
+    assert!(
+        collected.contains("text/event-stream") && collected.contains("event: pane"),
+        "unexpected SSE response: {collected}"
+    );
+    assert!(collected.contains("sse-initial-ok"), "missing snapshot text in SSE: {collected}");
+
+    web_task.abort();
+    engine.shutdown().await;
+    srv.kill().await;
+}

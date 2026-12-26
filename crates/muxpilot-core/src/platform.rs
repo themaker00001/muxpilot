@@ -64,28 +64,29 @@ impl PlatformProbe for NativePlatformProbe {
             probe.foreground_is_shell = is_shell_name(cmd);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             if let Some(tty_path) = pane_tty
                 && !tty_path.is_empty()
-                && let Some((canon, echo, pgid)) = linux_probe_tty(tty_path)
+                && let Some((canon, echo, pgid)) = unix_probe_tty(tty_path)
             {
                 probe.canonical = canon;
                 probe.echo = echo;
                 probe.foreground_pgid = pgid;
                 if let Some(p) = pgid
-                    && let Some(comm) = linux_read_comm(p)
+                    && let Some(comm) = read_comm(p)
                 {
                     probe.foreground_is_shell = is_shell_name(&comm);
                     probe.foreground_comm = Some(comm);
-                } else if let Some(comm) = linux_read_comm(pane_pid as i32)
-                    && probe.foreground_comm.is_none() {
-                        probe.foreground_comm = Some(comm);
-                    }
+                } else if let Some(comm) = read_comm(pane_pid as i32)
+                    && probe.foreground_comm.is_none()
+                {
+                    probe.foreground_comm = Some(comm);
+                }
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let _ = (pane_pid, pane_tty);
         }
@@ -97,7 +98,7 @@ impl PlatformProbe for NativePlatformProbe {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_read_comm(pid: i32) -> Option<String> {
+fn read_comm(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
     }
@@ -111,9 +112,40 @@ fn linux_read_comm(pid: i32) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn linux_probe_tty(tty_path: &str) -> Option<(bool, bool, Option<i32>)> {
+fn read_comm(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: proc_name writes at most buffersize bytes into buf and returns byte length (>0 on success).
+    let len = unsafe { proc_name(pid as libc::c_int, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let n = (len as usize).min(buf.len());
+    let slice = buf.get(..n)?;
+    let s = String::from_utf8_lossy(slice);
+    let trimmed = s.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn read_comm(_pid: i32) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_probe_tty(tty_path: &str) -> Option<(bool, bool, Option<i32>)> {
     use std::ffi::CString;
 
     if !Path::new(tty_path).exists() {

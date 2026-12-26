@@ -211,6 +211,7 @@ See [`plugins/examples/`](plugins/examples/) for:
 - `smart_reducer.py` — custom pytest/log folder callable via `plugin_call`
 - `event_notifier.py` — OSC 133 event ring & summary
 - `termux_notifier.py` — calls `termux-notification` (or `MUXPILOT_WEBHOOK_URL`) on non-zero exits
+- `android_adb.py` — opt-in Android automation over official Wireless Debugging / ADB (`open_app`, compact `ui_tree`, `ui_inspect`, **SHA-256 `tap_locked`**, `swipe`, `type_text`, `keyevent`, `logcat_tail`, `device_status`); unit-tested in `plugins/tests/test_android_adb.py`
 
 ### 7. Android Termux / ARM64 Build
 
@@ -226,7 +227,7 @@ See [`plugins/examples/`](plugins/examples/) for:
 
 1. **Zero-panic runtime discipline:** All workspace crates enforce `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::todo, clippy::unimplemented, clippy::dbg_macro)]` and compile with `panic = "unwind"` + `catch_unwind` containment.
 2. **Default-on secret redaction:** AWS, GitHub, OpenAI/Anthropic, Google, Slack, Bearer, URL-embedded passwords, PEM private keys, and `SECRET=`/`TOKEN=`/`PASSWORD=` assignments are masked before leaving the daemon.
-3. **SHA-256 approval-digest lock:** `approval_respond` checks the visible screen's SHA-256 digest under a per-pane send lock; any screen change rejects the stale approval with `ApprovalDigestMismatch`.
+3. **SHA-256 approval-digest lock:** `approval_respond` (and `android_adb.py`'s `tap_locked`) checks the visible screen's SHA-256 digest before acting; any screen change rejects the stale approval.
 4. **Strict slot ownership:** Created panes are tagged with `@muxpilot_owner`. Human panes are never clobbered or killed; `borrow`ed panes are released with zero keys sent.
 5. **SSH option-injection defense:** `SshTarget::validate` rejects hosts starting with `-` or containing whitespace/control bytes, and all remote tmux arguments use strict POSIX single-quoting.
 6. **Hex-literal `send-keys -H`:** Literal text can never be misinterpreted as tmux key names like `C-c` or expanded by the local shell.
@@ -237,7 +238,8 @@ See [`plugins/examples/`](plugins/examples/) for:
 
 - [x] **Phase 0–6:** Rust `tmux -C` engine, VT ring buffer, OSC 133 hooks, kernel PTY probe, slot safety, secret redaction, flight recorder, 14-tool MCP server, Python SDK, live `tmux 3.4` benchmark suite
 - [x] **Phase 7:** SSH `ControlMaster` remote targets, responsive `muxpilot web` tablet companion bridge, Android Termux notifier plugin, ARM64 cross-compile helper, GitHub Actions CI + Pages frontend
-- [ ] **Next:** Live `tmux 3.8+` native monitor (`set-hook -B` / `wait-for -E`) integration tests, SSE push stream for `muxpilot web`, macOS `proc_info` native probe
+- [x] **Phase 8:** Real-time **SSE streaming** (`GET /api/stream`) for `muxpilot web`, opt-in **`android_adb.py`** plugin with SHA-256 `tap_locked` + mocked unit tests, **macOS `proc_name` / `termios` `PlatformProbe`**, live **Python plugin crash → watchdog restart** test, and multi-platform **GitHub Release** workflow (`linux-x86_64`, `linux-arm64`, `darwin-arm64`)
+- [ ] **Next:** Live `tmux 3.8+` native monitor (`set-hook -B` / `wait-for -E`) integration tests, `agent-grid` multi-pane layout helper, head-to-head external `tmux` MCP benchmarks
 
 ---
 

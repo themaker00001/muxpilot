@@ -442,17 +442,17 @@ cargo build --release
       note: "Validates SSH host names against option injection and strictly POSIX-quotes all remote tmux args.",
     },
     web: {
-      title: "Responsive Tablet Companion Bridge (HTTP/1.1 + Bearer Auth)",
+      title: "Responsive Tablet Companion Bridge (HTTP/1.1 + Live SSE + Bearer Auth)",
       code: `# Safe loopback default
 ./target/release/muxpilot web --bind 127.0.0.1:7878
 
 # LAN / Tailscale access protected by bearer token
 MUXPILOT_WEB_TOKEN="replace-with-strong-secret" \\
   ./target/release/muxpilot web --bind 0.0.0.0:7878`,
-      note: "Monitor slots, inspect folded/redacted output, trigger C-c, and approve SHA-256 prompts directly from a tablet browser.",
+      note: "Streams live folded/redacted output over GET /api/stream (Server-Sent Events), triggers C-c, and locks approvals with SHA-256.",
     },
     python: {
-      title: "Crash-isolated Python plugin (Unix-domain NDJSON SDK)",
+      title: "Crash-isolated Python plugins (including opt-in android_adb.py)",
       code: `import asyncio
 from muxpilot_sdk import MuxPilotPlugin
 
@@ -469,7 +469,7 @@ def ping(_params: dict) -> dict:
     return {"ok": True}
 
 asyncio.run(plugin.run())`,
-      note: "If a plugin crashes or hangs, the Rust watchdog isolates the timeout and restarts it without touching tmux.",
+      note: "Includes smart_reducer.py, event_notifier.py, termux_notifier.py, and opt-in android_adb.py (Wireless Debugging + SHA-256 tap_locked).",
     },
   };
 

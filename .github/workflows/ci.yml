@@ -21,6 +21,8 @@ jobs:
         run: cargo clippy --workspace --lib --bins -- -D warnings
       - name: Run unit, proptest, and live tmux tests
         run: cargo test --workspace
+      - name: Run Python plugin unit tests
+        run: python3 -m unittest discover -s plugins/tests -v
       - name: Build release binary
         run: cargo build --release
       - name: Run live tmux benchmark smoke check
