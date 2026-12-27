@@ -24,11 +24,27 @@ pub struct WebConfig {
 }
 
 /// Start the companion HTTP server until `shutdown` resolves or the listener fails.
+///
+/// Fails closed if bound to a non-loopback address without a non-empty bearer token.
 pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), CoreError> {
-    if !cfg.bind.ip().is_loopback() && cfg.token.is_none() {
+    let cleaned_token = cfg
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if !cfg.bind.ip().is_loopback() && cleaned_token.is_none() {
+        return Err(CoreError::PolicyRefused(format!(
+            "refusing to bind muxpilot web to non-loopback address {} without a non-empty bearer token (--token or MUXPILOT_WEB_TOKEN)",
+            cfg.bind
+        )));
+    }
+    if let Some(ref t) = cleaned_token
+        && t.len() < 16
+    {
         warn!(
             bind = %cfg.bind,
-            "muxpilot web bound to non-loopback address without --token; anyone on the network can access it"
+            "muxpilot web bearer token is shorter than 16 characters; consider using a stronger random secret"
         );
     }
 
@@ -36,8 +52,9 @@ pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), Cor
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "muxpilot tablet companion bridge listening");
 
-    let token = Arc::new(cfg.token);
+    let token = Arc::new(cleaned_token);
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(64));
+    let sse_limit = Arc::new(tokio::sync::Semaphore::new(MAX_SSE_STREAMS));
 
     loop {
         let (stream, _peer) = listener.accept().await?;
@@ -48,60 +65,120 @@ pub async fn serve_web(engine: MuxPilotEngine, cfg: WebConfig) -> Result<(), Cor
         };
         let eng = engine.clone();
         let tok = Arc::clone(&token);
+        let sse = Arc::clone(&sse_limit);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, eng, tok).await {
+            if let Err(e) = handle_connection(stream, eng, tok, sse).await {
                 warn!(error = %e, "web connection error");
             }
         });
     }
 }
 
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_SSE_STREAMS: usize = 16;
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Extract the bare host (without optional `:port`) from an authority string like
+/// `127.0.0.1:7878`, `localhost`, or `[::1]:7878`.
+fn extract_host(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return trimmed.get(..end.saturating_add(2)).unwrap_or(trimmed);
+        }
+        return trimmed;
+    }
+    trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+}
+
+fn is_loopback_host(authority: &str) -> bool {
+    let host = extract_host(authority);
+    host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("[::1]")
+}
 
 fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let stripped = trimmed
+    if trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(stripped) = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let origin_host = stripped.split('/').next().unwrap_or("");
+    else {
+        return false;
+    };
+    let origin_authority = stripped.split('/').next().unwrap_or("");
+    if origin_authority.is_empty() {
+        return false;
+    }
     if let Some(h) = host_header
-        && origin_host.eq_ignore_ascii_case(h.trim())
+        && origin_authority.eq_ignore_ascii_case(h.trim())
     {
         return true;
     }
-    origin_host.starts_with("127.0.0.1")
-        || origin_host.starts_with("localhost")
-        || origin_host.starts_with("[::1]")
+    is_loopback_host(origin_authority)
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
     engine: MuxPilotEngine,
     token: Arc<Option<String>>,
+    sse_limit: Arc<tokio::sync::Semaphore>,
 ) -> Result<(), CoreError> {
     let mut buf = vec![0u8; 8192];
     let mut total = Vec::new();
     let header_end;
 
     loop {
-        let n = stream.read(&mut buf).await?;
+        let n = match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "application/json",
+                    r#"{"error":"request timed out"}"#,
+                )
+                .await;
+                return Ok(());
+            }
+        };
         if n == 0 {
             return Ok(());
         }
         let chunk = buf.get(..n).unwrap_or(&[]);
         total.extend_from_slice(chunk);
-        if total.len() > MAX_REQUEST_BYTES {
-            write_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"payload too large"}"#).await?;
-            return Ok(());
-        }
         if let Some(pos) = find_double_crlf(&total) {
+            if pos > MAX_HEADER_BYTES {
+                write_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "application/json",
+                    r#"{"error":"headers too large"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
             header_end = pos;
             break;
+        }
+        if total.len() > MAX_HEADER_BYTES {
+            write_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                r#"{"error":"headers too large"}"#,
+            )
+            .await?;
+            return Ok(());
         }
     }
 
@@ -120,6 +197,20 @@ async fn handle_connection(
         }
     }
 
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        write_response(
+            &mut stream,
+            "501 Not Implemented",
+            "application/json",
+            r#"{"error":"chunked transfer encoding not supported"}"#,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let content_len = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
@@ -131,7 +222,19 @@ async fn handle_connection(
 
     let body_start = header_end.saturating_add(4);
     while total.len().saturating_sub(body_start) < content_len {
-        let n = stream.read(&mut buf).await?;
+        let n = match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "application/json",
+                    r#"{"error":"body read timed out"}"#,
+                )
+                .await;
+                return Ok(());
+            }
+        };
         if n == 0 {
             break;
         }
@@ -154,9 +257,8 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Reject cross-site POST requests via Origin header check (CSRF defense).
-    if method == "POST"
-        && path.starts_with("/api/")
+    // Reject cross-origin requests across all /api/* routes when an Origin header is present.
+    if path.starts_with("/api/")
         && let Some(origin) = headers.get("origin")
         && !is_allowed_origin(origin, headers.get("host").map(String::as_str))
     {
@@ -164,18 +266,22 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Optional bearer auth for all /api/* endpoints.
+    // Bearer auth for all /api/* endpoints.
+    // Query-string `?token=` is permitted ONLY on GET /api/stream because browser
+    // `EventSource` cannot attach custom `Authorization` headers.
     if path.starts_with("/api/")
         && let Some(expected) = token.as_deref()
     {
-        let auth_ok = headers
+        let header_ok = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()))
-            || qparams
+            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+        let sse_query_ok = method == "GET"
+            && path == "/api/stream"
+            && qparams
                 .get("token")
                 .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
-        if !auth_ok {
+        if !(header_ok || sse_query_ok) {
             write_response(&mut stream, "401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#).await?;
             return Ok(());
         }
@@ -183,6 +289,16 @@ async fn handle_connection(
 
     let slot = qparams.get("slot").and_then(|s| s.parse::<u32>().ok());
     if method == "GET" && path == "/api/stream" {
+        let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
+            write_response(
+                &mut stream,
+                "429 Too Many Requests",
+                "application/json",
+                r#"{"error":"max concurrent SSE streams reached"}"#,
+            )
+            .await?;
+            return Ok(());
+        };
         let fold = qparams.get("fold").map(|s| s != "false");
         let redact = qparams.get("redact").map(|s| s != "false");
         stream_sse(&mut stream, &engine, slot, fold, redact).await?;
@@ -333,12 +449,22 @@ async fn write_response(
     body: &str,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await
+    match tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "response write timed out",
+        )),
+    }
 }
 
 async fn stream_sse(
@@ -583,5 +709,19 @@ mod tests {
         assert!(constant_time_eq(b"secret123", b"secret123"));
         assert!(!constant_time_eq(b"secret123", b"secret124"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn origin_check_blocks_lookalike_hosts_and_null() {
+        assert!(is_allowed_origin("http://127.0.0.1:7878", Some("127.0.0.1:7878")));
+        assert!(is_allowed_origin("http://localhost:7878", Some("localhost:7878")));
+        assert!(is_allowed_origin("http://[::1]:7878", Some("[::1]:7878")));
+        assert!(is_allowed_origin("https://100.64.0.10:7878", Some("100.64.0.10:7878")));
+
+        assert!(!is_allowed_origin("null", Some("127.0.0.1:7878")));
+        assert!(!is_allowed_origin("http://localhost.attacker.example", Some("127.0.0.1:7878")));
+        assert!(!is_allowed_origin("http://127.0.0.1.nip.io:7878", Some("127.0.0.1:7878")));
+        assert!(!is_allowed_origin("http://evil.example", Some("100.64.0.10:7878")));
+        assert!(!is_allowed_origin("file:///tmp/index.html", Some("127.0.0.1:7878")));
     }
 }

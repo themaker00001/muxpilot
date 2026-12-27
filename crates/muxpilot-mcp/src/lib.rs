@@ -288,18 +288,47 @@ pub async fn dispatch_tool(
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "tmux_raw" if enable_advanced => {
+            const MAX_RAW_CMD_BYTES: usize = 4096;
             let cmd = args
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing required argument: command".to_owned())?;
+            if cmd.trim().is_empty() {
+                return Err("tmux_raw command must not be empty".to_owned());
+            }
+            if cmd.len() > MAX_RAW_CMD_BYTES {
+                return Err(format!(
+                    "tmux_raw command exceeds {MAX_RAW_CMD_BYTES} byte limit"
+                ));
+            }
+            if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+                return Err(
+                    "tmux_raw command must not contain CR, LF, or NUL bytes".to_owned(),
+                );
+            }
+            let verb = cmd.split_whitespace().next().unwrap_or("");
+            let preview = muxpilot_vt::redact_secrets(cmd).text;
+            let preview_short: String = preview.chars().take(120).collect();
+            engine.trace().record(
+                "mcp_tmux_raw",
+                None,
+                json!({ "verb": verb, "preview": preview_short }),
+            );
             let out = engine
                 .control()
                 .execute_raw(cmd)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "output": out }))
+            let redacted = muxpilot_vt::redact_secrets(&out);
+            Ok(json!({
+                "output": redacted.text,
+                "redacted_count": redacted.count,
+            }))
         }
         "plugin_call" if enable_advanced => {
+            const MAX_PLUGIN_PARAMS_BYTES: usize = 256 * 1024;
+            const MIN_PLUGIN_TIMEOUT_MS: u64 = 50;
+            const MAX_PLUGIN_TIMEOUT_MS: u64 = 30_000;
             let plugin = args
                 .get("plugin")
                 .and_then(Value::as_str)
@@ -308,8 +337,35 @@ pub async fn dispatch_tool(
                 .get("method")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing required argument: method".to_owned())?;
+            let is_safe_ident = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            };
+            if !is_safe_ident(plugin) || !is_safe_ident(method) {
+                return Err(
+                    "plugin and method must be 1..=64 ASCII chars from [A-Za-z0-9_.-]"
+                        .to_owned(),
+                );
+            }
             let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5_000);
+            let params_bytes = serde_json::to_vec(&params).map_or(usize::MAX, |v| v.len());
+            if params_bytes > MAX_PLUGIN_PARAMS_BYTES {
+                return Err(format!(
+                    "plugin_call params exceed {MAX_PLUGIN_PARAMS_BYTES} byte limit"
+                ));
+            }
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000)
+                .clamp(MIN_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS);
+            engine.trace().record(
+                "mcp_plugin_call",
+                None,
+                json!({ "plugin": plugin, "method": method, "timeout_ms": timeout_ms }),
+            );
             engine
                 .call_plugin(plugin, method, params, timeout_ms)
                 .await

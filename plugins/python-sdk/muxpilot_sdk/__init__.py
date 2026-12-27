@@ -10,12 +10,21 @@ from typing import Any, Awaitable, Callable
 Handler = Callable[[dict[str, Any]], Awaitable[Any] | Any]
 
 
+MAX_FRAME_BYTES = 1024 * 1024
+
+
 class MuxPilotPlugin:
     """Connects to the Rust muxpilot core over a Unix-domain NDJSON socket."""
 
-    def __init__(self, name: str | None = None, socket_path: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str | None = None,
+        socket_path: str | None = None,
+        token: str | None = None,
+    ) -> None:
         self.name = name or os.environ.get("MUXPILOT_PLUGIN_NAME", "unnamed_plugin")
         self.socket_path = socket_path or os.environ.get("MUXPILOT_PLUGIN_SOCKET", "")
+        self.token = token if token is not None else os.environ.get("MUXPILOT_PLUGIN_TOKEN", "")
         self._methods: dict[str, Handler] = {}
         self._events: dict[str, Handler] = {}
 
@@ -39,16 +48,23 @@ class MuxPilotPlugin:
 
     async def emit(self, writer: asyncio.StreamWriter, event: str, data: Any) -> None:
         """Send a structured event back to the Rust flight recorder."""
-        line = json.dumps({"event": event, "data": data}) + "\n"
-        writer.write(line.encode("utf-8"))
+        encoded = (json.dumps({"event": event, "data": data}) + "\n").encode("utf-8")
+        if len(encoded) > MAX_FRAME_BYTES:
+            raise ValueError(f"event frame exceeds {MAX_FRAME_BYTES} byte limit")
+        writer.write(encoded)
         await writer.drain()
 
     async def run(self) -> None:
         if not self.socket_path:
             raise RuntimeError("MUXPILOT_PLUGIN_SOCKET is not set")
 
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
-        hello = json.dumps({"hello": self.name}) + "\n"
+        reader, writer = await asyncio.open_unix_connection(
+            self.socket_path, limit=MAX_FRAME_BYTES
+        )
+        hello_payload: dict[str, Any] = {"hello": self.name}
+        if self.token:
+            hello_payload["token"] = self.token
+        hello = json.dumps(hello_payload) + "\n"
         writer.write(hello.encode("utf-8"))
         await writer.drain()
 
@@ -56,6 +72,8 @@ class MuxPilotPlugin:
             while True:
                 raw = await reader.readline()
                 if not raw:
+                    break
+                if len(raw) > MAX_FRAME_BYTES:
                     break
                 msg = json.loads(raw.decode("utf-8"))
                 if "id" in msg and "method" in msg:
@@ -71,7 +89,18 @@ class MuxPilotPlugin:
                             reply = {"id": req_id, "result": out}
                         except Exception as exc:  # noqa: BLE001 - isolate plugin errors
                             reply = {"id": req_id, "error": str(exc)}
-                    writer.write((json.dumps(reply) + "\n").encode("utf-8"))
+                    encoded = (json.dumps(reply) + "\n").encode("utf-8")
+                    if len(encoded) > MAX_FRAME_BYTES:
+                        encoded = (
+                            json.dumps(
+                                {
+                                    "id": req_id,
+                                    "error": f"response exceeds {MAX_FRAME_BYTES} byte limit",
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    writer.write(encoded)
                     await writer.drain()
                 elif "event" in msg:
                     handler = self._events.get(msg["event"])

@@ -424,6 +424,30 @@ async fn live_plugin_crash_watchdog_restart_and_web_sse() {
     );
     assert!(collected.contains("sse-initial-ok"), "missing snapshot text in SSE: {collected}");
 
+    // Query-string `?token=` must NOT authenticate non-SSE endpoints.
+    let mut rest_conn = TcpStream::connect(addr).await.expect("connect rest");
+    let rest_req = format!(
+        "GET /api/info?token=sse-tok HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    rest_conn.write_all(rest_req.as_bytes()).await.expect("write rest req");
+    let mut rest_resp = String::new();
+    let _ = rest_conn.read_to_string(&mut rest_resp).await;
+    assert!(
+        rest_resp.starts_with("HTTP/1.1 401"),
+        "non-SSE ?token= should be rejected with 401, got: {rest_resp}"
+    );
+
+    // Non-loopback bind without bearer token must fail closed.
+    let refused = muxpilot_core::serve_web(
+        engine.clone(),
+        muxpilot_core::WebConfig {
+            bind: "0.0.0.0:0".parse().expect("addr"),
+            token: None,
+        },
+    )
+    .await;
+    assert!(refused.is_err(), "non-loopback bind without token must fail closed");
+
     web_task.abort();
     engine.shutdown().await;
     srv.kill().await;

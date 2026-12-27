@@ -53,6 +53,27 @@ async fn mcp_default_surface_and_roundtrip() {
     // Advanced tool must be rejected when not opted in.
     assert!(dispatch_tool(&engine, "tmux_raw", &json!({ "command": "list-panes" }), false).await.is_err());
 
+    // Even with --advanced, control-mode newline injection and unsafe plugin identifiers are rejected.
+    assert!(
+        dispatch_tool(&engine, "tmux_raw", &json!({ "command": "list-panes\nkill-server" }), true)
+            .await
+            .is_err()
+    );
+    assert!(
+        dispatch_tool(
+            &engine,
+            "plugin_call",
+            &json!({ "plugin": "../evil", "method": "ping" }),
+            true
+        )
+        .await
+        .is_err()
+    );
+    let raw_ok = dispatch_tool(&engine, "tmux_raw", &json!({ "command": "list-panes" }), true)
+        .await
+        .expect("safe tmux_raw");
+    assert!(raw_ok.get("output").is_some() && raw_ok.get("redacted_count").is_some());
+
     let closed = dispatch_tool(&engine, "pane_close", &json!({ "slot": "all" }), false)
         .await
         .expect("pane_close");
