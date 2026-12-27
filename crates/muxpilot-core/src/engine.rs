@@ -1035,6 +1035,9 @@ impl MuxPilotEngine {
     }
 
     /// Inspect a pane for an approval/permission prompt and return its SHA-256 screen digest.
+    ///
+    /// Derives `semantic` from the **exact same `capture-pane` snapshot** hashed into `digest`
+    /// so inspect itself has no internal snapshot mismatch.
     pub async fn approval_inspect(
         &self,
         slot: Option<u32>,
@@ -1047,7 +1050,36 @@ impl MuxPilotEngine {
             .await?;
         let digest = sha256_digest(&raw);
         let scrubbed = muxpilot_vt::redact_secrets(&raw).text;
-        let report = self.pane_state(slot, pane_id_override).await?;
+
+        let info = self.fetch_pane_info(&pane_id).await?;
+        let tty = if self.cfg.socket.is_remote() {
+            TtyProbe {
+                foreground_comm: Some(info.foreground_cmd.clone()),
+                foreground_is_shell: crate::platform::is_shell_name(&info.foreground_cmd),
+                ..TtyProbe::default()
+            }
+        } else {
+            self.probe
+                .probe_pane(info.pane_pid, Some(&info.pane_tty), Some(&info.foreground_cmd))
+        };
+        let (alt_screen, osc_state) = {
+            let g = self.buffers.lock().await;
+            g.get(&pane_id).map_or(
+                (false, muxpilot_vt::Osc133State::Unknown),
+                |b| (b.alternate_screen(), b.osc133_state()),
+            )
+        };
+        let semantic = classify_pane(&StateSignals {
+            is_dead: info.is_dead,
+            alternate_screen: alt_screen,
+            foreground_cmd: Some(&info.foreground_cmd),
+            foreground_is_shell: tty.foreground_is_shell,
+            tty_echo_off: !tty.echo,
+            tty_canonical: tty.canonical,
+            osc133_state: osc_state,
+            screen_tail: &raw,
+        });
+
         self.trace.record(
             "approval_inspect",
             Some(&pane_id),
@@ -1055,13 +1087,17 @@ impl MuxPilotEngine {
         );
         Ok(ApprovalInspectResult {
             pane_id,
-            semantic: report.semantic,
+            semantic,
             digest,
             screen: scrubbed,
         })
     }
 
-    /// Respond to a permission prompt strictly under a send lock after verifying the SHA-256 digest.
+    /// Respond to a permission prompt strictly under a send lock after verifying:
+    /// 1. `expected_digest` is a valid 64-char lowercase hex SHA-256 digest
+    /// 2. The pane is alive and not flickering/redrawing (double-capture stability check)
+    /// 3. Both captures match `expected_digest`
+    /// 4. Key + `Enter` are sent in a **single control-mode command line** to minimize TOCTOU window
     pub async fn approval_respond(
         &self,
         slot: Option<u32>,
@@ -1069,37 +1105,69 @@ impl MuxPilotEngine {
         expected_digest: &str,
         decision: ApprovalDecision,
     ) -> Result<String, CoreError> {
+        let valid_hex = expected_digest.len() == 64
+            && expected_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid_hex {
+            return Err(CoreError::InvalidArgument(
+                "expected_digest must be a 64-character lowercase hex SHA-256 string".to_owned(),
+            ));
+        }
+
         let (pane_id, _) = self.resolve_existing_pane(slot, pane_id_override).await?;
         let lock = self.pane_send_lock(&pane_id).await;
         let _guard = lock.lock().await;
 
-        let raw = self
-            .client
-            .execute_raw(&build_capture_pane(&pane_id, None, None, true, false))
-            .await?;
-        let actual = sha256_digest(&raw);
-        if actual != expected_digest {
+        let info = self.fetch_pane_info(&pane_id).await?;
+        if info.is_dead {
+            return Err(CoreError::PolicyRefused(format!(
+                "pane {pane_id} is dead; refusing to send approval"
+            )));
+        }
+
+        let cap_cmd = build_capture_pane(&pane_id, None, None, true, false);
+        let snap1 = self.client.execute_raw(&cap_cmd).await?;
+        let d1 = sha256_digest(&snap1);
+        if d1 != expected_digest {
             return Err(CoreError::ApprovalDigestMismatch {
                 expected: expected_digest.to_owned(),
-                actual,
+                actual: d1,
             });
         }
 
+        // Stability check: catch asynchronous TUI redraws/flicker before injecting input.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let snap2 = self.client.execute_raw(&cap_cmd).await?;
+        let d2 = sha256_digest(&snap2);
+        if d2 != expected_digest {
+            self.trace.record(
+                "approval_flicker_blocked",
+                Some(&pane_id),
+                serde_json::json!({ "expected": expected_digest, "actual": d2 }),
+            );
+            return Err(CoreError::ApprovalDigestMismatch {
+                expected: expected_digest.to_owned(),
+                actual: d2,
+            });
+        }
+
+        // Send key + Enter atomically in one control-mode line (no inter-command gap).
         let key = match decision {
             ApprovalDecision::ApproveOnce => "y",
             ApprovalDecision::Deny => "n",
         };
-        self.client
-            .execute_raw(&build_send_literal_bytes(&pane_id, key.as_bytes()))
-            .await?;
-        self.client
-            .execute_raw(&build_send_key_names(&pane_id, &["Enter"]))
-            .await?;
+        let combined = format!(
+            "{} ; {}",
+            build_send_literal_bytes(&pane_id, key.as_bytes()),
+            build_send_key_names(&pane_id, &["Enter"])
+        );
+        self.client.execute_raw(&combined).await?;
 
         self.trace.record(
             "approval_respond",
             Some(&pane_id),
-            serde_json::json!({ "decision": decision, "digest": actual }),
+            serde_json::json!({ "decision": decision, "digest": d2 }),
         );
         Ok(pane_id)
     }

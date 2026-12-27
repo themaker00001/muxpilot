@@ -180,13 +180,25 @@ async fn live_borrow_protection_interrupt_and_approval_digest() {
         .expect("open owned");
     assert!(owned.created);
 
+    let malformed = engine
+        .approval_respond(Some(1), None, "not-a-sha256", ApprovalDecision::ApproveOnce)
+        .await;
+    assert!(malformed.is_err(), "malformed digest must be rejected");
+
     let bad = engine
         .approval_respond(Some(1), None, &sha256_digest("stale"), ApprovalDecision::ApproveOnce)
         .await;
     assert!(bad.is_err(), "stale digest must be rejected");
 
     let inspect = engine.approval_inspect(Some(1), None).await.expect("inspect");
-    assert!(!inspect.digest.is_empty());
+    assert_eq!(inspect.digest.len(), 64);
+
+    // Matching digest on a stable idle pane passes double-capture and single-line send-keys ; Enter.
+    let approved_pane = engine
+        .approval_respond(Some(1), None, &inspect.digest, ApprovalDecision::ApproveOnce)
+        .await
+        .expect("matching digest on stable pane should succeed");
+    assert_eq!(approved_pane, owned.pane_id);
 
     // Verify C-c with literal=false interrupts a running sleep immediately.
     engine

@@ -274,6 +274,7 @@ struct PerformerState {
     current_line: String,
     cursor_col: usize,
     alternate_screen: bool,
+    in_private_key: bool,
     osc133_state: Osc133State,
     osc133_started_count: u64,
     osc133_finished_count: u64,
@@ -292,6 +293,7 @@ impl PerformerState {
             current_line: String::new(),
             cursor_col: 0,
             alternate_screen: false,
+            in_private_key: false,
             osc133_state: Osc133State::Unknown,
             osc133_started_count: 0,
             osc133_finished_count: 0,
@@ -305,9 +307,26 @@ impl PerformerState {
         if self.lines.len() >= self.max_lines {
             let _ = self.lines.pop_front();
         }
+        // Track multi-line PEM private key blocks across seq boundaries so
+        // `read_delta(since_seq)` mid-block never leaks raw key material.
+        let stored = if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+            if !text.contains("-----END ") {
+                self.in_private_key = true;
+            }
+            "[REDACTED:private_key_begin]".to_owned()
+        } else if self.in_private_key {
+            if text.contains("-----END ") && text.contains("PRIVATE KEY-----") {
+                self.in_private_key = false;
+                "[REDACTED:private_key_end]".to_owned()
+            } else {
+                "[REDACTED:private_key_body]".to_owned()
+            }
+        } else {
+            text
+        };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.lines.push_back(SeqLine { seq, text });
+        self.lines.push_back(SeqLine { seq, text: stored });
     }
 
     fn commit_current_line(&mut self) {
@@ -506,6 +525,21 @@ mod tests {
         buf.feed(b"loading...\r\x1b[2Kdone\n");
         let delta = buf.read_delta(0, ReadOptions::default());
         assert_eq!(delta.text, "done");
+    }
+
+    #[test]
+    fn scrubs_split_pem_block_across_seq_boundary() {
+        let mut buf = PaneBuffer::new(50);
+        let header = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
+        let footer = format!("-----{} {}-----", "END", "PRIVATE KEY");
+        buf.feed(format!("{header}\n").as_bytes());
+        let mid_cursor = buf.cursor();
+        buf.feed(format!("MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKg=\n{footer}\n").as_bytes());
+
+        let delta = buf.read_delta(mid_cursor, ReadOptions { fold: false, redact: false });
+        assert!(!delta.text.contains("MIIEvgIBADAN"), "key body leaked across seq boundary: {}", delta.text);
+        assert!(delta.text.contains("[REDACTED:private_key_body]"));
+        assert!(delta.text.contains("[REDACTED:private_key_end]"));
     }
 
     proptest! {
