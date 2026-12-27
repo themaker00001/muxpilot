@@ -27,7 +27,9 @@ pub fn build_new_window(
     print_format: Option<&str>,
 ) -> String {
     if caps.rewrite_neww_as_split_break {
-        let mut parts = vec!["splitw".to_owned(), "-d".to_owned()];
+        // Do NOT pass -d to splitw: without selecting the new pane first,
+        // the chained `breakp` would tear out the user's active pane instead.
+        let mut parts = vec!["splitw".to_owned()];
         if let Some(t) = target_session {
             parts.push("-t".to_owned());
             parts.push(quote_tmux_arg(t));
@@ -159,10 +161,11 @@ mod tests {
 
         assert!(build_new_window(&c34, Some("work"), Some("logs"), true, Some("#{pane_id}"))
             .starts_with("new-window -d"));
-        assert!(build_new_window(&c35a, Some("work"), Some("logs"), true, Some("#{pane_id}"))
-            .contains("splitw -d")
-            && build_new_window(&c35a, Some("work"), Some("logs"), true, Some("#{pane_id}"))
-                .contains("; breakp -d"));
+        let c35_cmd = build_new_window(&c35a, Some("work"), Some("logs"), true, Some("#{pane_id}"));
+        assert!(
+            c35_cmd.starts_with("splitw -t work ; breakp -d"),
+            "3.5a rewrite must not pass -d to splitw: {c35_cmd}"
+        );
     }
 
     #[test]

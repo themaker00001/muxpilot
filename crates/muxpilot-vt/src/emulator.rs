@@ -117,9 +117,11 @@ impl PaneBuffer {
         self.state.lines.clear();
         self.state.current_line.clear();
         self.state.cursor_col = 0;
+        self.state.in_private_key = false;
         for line in text.lines() {
             self.state.push_committed_line(line.to_owned());
         }
+        self.state.in_private_key = false;
     }
 
     /// Latest monotonic sequence number (pass as `since_seq` to read only new lines).
@@ -307,19 +309,43 @@ impl PerformerState {
         if self.lines.len() >= self.max_lines {
             let _ = self.lines.pop_front();
         }
-        // Track multi-line PEM private key blocks across seq boundaries so
-        // `read_delta(since_seq)` mid-block never leaks raw key material.
-        let stored = if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-            if !text.contains("-----END ") {
+        // Track multi-line PEM/PGP private key blocks across seq boundaries so
+        // `read_delta(since_seq)` mid-block never leaks raw key material, while
+        // automatically exiting if the output was truncated (e.g. `head -n 5 id_rsa`).
+        let is_pem_begin = text.contains("-----BEGIN ")
+            && (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----"));
+        let is_pem_end = text.contains("-----END ")
+            && (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----"));
+        let looks_like_pem_body = {
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && (trimmed.starts_with("Proc-Type:")
+                    || trimmed.starts_with("DEK-Info:")
+                    || trimmed.starts_with("Version:")
+                    || trimmed.starts_with("Comment:")
+                    || trimmed.starts_with("Hash:")
+                    || trimmed.starts_with("Charset:")
+                    || trimmed.starts_with("MessageID:")
+                    || trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')))
+        };
+        let stored = if is_pem_begin {
+            if !is_pem_end {
                 self.in_private_key = true;
             }
             "[REDACTED:private_key_begin]".to_owned()
         } else if self.in_private_key {
-            if text.contains("-----END ") && text.contains("PRIVATE KEY-----") {
+            if is_pem_end {
                 self.in_private_key = false;
                 "[REDACTED:private_key_end]".to_owned()
-            } else {
+            } else if looks_like_pem_body {
                 "[REDACTED:private_key_body]".to_owned()
+            } else {
+                // Truncated key followed by normal terminal output (e.g. prompt).
+                self.in_private_key = false;
+                text
             }
         } else {
             text

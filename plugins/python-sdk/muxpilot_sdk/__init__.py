@@ -70,26 +70,49 @@ class MuxPilotPlugin:
 
         try:
             while True:
-                raw = await reader.readline()
+                try:
+                    raw = await reader.readline()
+                except (asyncio.LimitOverrunError, ValueError):
+                    break
                 if not raw:
                     break
                 if len(raw) > MAX_FRAME_BYTES:
                     break
-                msg = json.loads(raw.decode("utf-8"))
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
                 if "id" in msg and "method" in msg:
                     req_id = msg["id"]
                     handler = self._methods.get(msg["method"])
                     if handler is None:
-                        reply = {"id": req_id, "error": f"unknown method: {msg['method']}"}
+                        reply: dict[str, Any] = {
+                            "id": req_id,
+                            "error": f"unknown method: {msg['method']}",
+                        }
                     else:
                         try:
-                            out = handler(msg.get("params") or {})
-                            if asyncio.iscoroutine(out):
-                                out = await out
+                            params = msg.get("params") or {}
+                            if asyncio.iscoroutinefunction(handler):
+                                out = await handler(params)
+                            else:
+                                out = await asyncio.to_thread(handler, params)
+                                if asyncio.iscoroutine(out):
+                                    out = await out
                             reply = {"id": req_id, "result": out}
                         except Exception as exc:  # noqa: BLE001 - isolate plugin errors
                             reply = {"id": req_id, "error": str(exc)}
-                    encoded = (json.dumps(reply) + "\n").encode("utf-8")
+                    try:
+                        encoded = (json.dumps(reply) + "\n").encode("utf-8")
+                    except TypeError as exc:
+                        encoded = (
+                            json.dumps(
+                                {"id": req_id, "error": f"non-serializable result: {exc}"}
+                            )
+                            + "\n"
+                        ).encode("utf-8")
                     if len(encoded) > MAX_FRAME_BYTES:
                         encoded = (
                             json.dumps(
@@ -105,9 +128,16 @@ class MuxPilotPlugin:
                 elif "event" in msg:
                     handler = self._events.get(msg["event"])
                     if handler is not None:
-                        out = handler(msg.get("data") or {})
-                        if asyncio.iscoroutine(out):
-                            await out
+                        try:
+                            data = msg.get("data") or {}
+                            if asyncio.iscoroutinefunction(handler):
+                                await handler(data)
+                            else:
+                                out = await asyncio.to_thread(handler, data)
+                                if asyncio.iscoroutine(out):
+                                    await out
+                        except Exception:  # noqa: BLE001 - keep plugin alive on event error
+                            pass
         finally:
             writer.close()
             await writer.wait_closed()

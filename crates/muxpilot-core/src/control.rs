@@ -300,6 +300,28 @@ impl ControlModeClient {
             .stdout
             .take()
             .ok_or_else(|| CoreError::Transport("tmux -C stdout missing".to_owned()))?;
+        if let Some(stderr) = child.stderr.take() {
+            let trace_err = trace.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let msg: String = line.trim().chars().take(240).collect();
+                    if !msg.is_empty() {
+                        warn!(stderr = %msg, "tmux -C stderr");
+                        trace_err.record(
+                            "tmux_stderr",
+                            None,
+                            serde_json::json!({ "line": msg }),
+                        );
+                    }
+                    line.clear();
+                }
+            });
+        }
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<PendingCommand>(256);
         let (events_tx, _) = broadcast::channel::<Notification>(cfg.event_buffer.max(64));
@@ -541,9 +563,12 @@ impl ControlModeClient {
         let snap = self
             .execute_raw(&build_capture_pane(pane_id, Some(-2000), None, true, false))
             .await?;
-        let _ = self
-            .execute_raw(&build_pane_flow_action(pane_id, "continue"))
-            .await;
+        self.execute_raw(&build_pane_flow_action(pane_id, "continue"))
+            .await?;
+        {
+            let mut g = self.paused_panes.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(pane_id);
+        }
         self.trace.record(
             "flow_resync",
             Some(pane_id),

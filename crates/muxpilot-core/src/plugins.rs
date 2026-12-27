@@ -73,6 +73,7 @@ struct LivePlugin {
 
 struct SupervisedEntry {
     spec: PluginSpec,
+    auth_token: String,
     restarts: u32,
     dropped_events: u64,
     last_error: Option<String>,
@@ -83,7 +84,6 @@ struct SupervisedEntry {
 #[derive(Clone)]
 pub struct PluginHost {
     socket_path: PathBuf,
-    auth_token: Arc<String>,
     entries: Arc<Mutex<HashMap<String, SupervisedEntry>>>,
     next_id: Arc<Mutex<u64>>,
     trace: FlightRecorder,
@@ -115,11 +115,9 @@ impl PluginHost {
             std::fs::set_permissions(&socket_path, perms)?;
         }
 
-        let auth_token = Arc::new(generate_plugin_token());
         let entries = Arc::new(Mutex::new(HashMap::new()));
         let entries_accept = Arc::clone(&entries);
         let trace_accept = trace.clone();
-        let token_accept = Arc::clone(&auth_token);
         let next_conn_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let conn_limit = Arc::new(Semaphore::new(MAX_PLUGIN_CONNECTIONS));
 
@@ -134,13 +132,12 @@ impl PluginHost {
                         };
                         let ent = Arc::clone(&entries_accept);
                         let tr = trace_accept.clone();
-                        let tok = Arc::clone(&token_accept);
                         let conn_id =
                             next_conn_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(e) =
-                                handle_plugin_conn(stream, conn_id, ent, tok, tr.clone()).await
+                                handle_plugin_conn(stream, conn_id, ent, tr.clone()).await
                             {
                                 tr.record(
                                     "plugin_conn_error",
@@ -160,7 +157,6 @@ impl PluginHost {
 
         Ok(Self {
             socket_path,
-            auth_token,
             entries,
             next_id: Arc::new(Mutex::new(1)),
             trace,
@@ -182,12 +178,14 @@ impl PluginHost {
                 "plugin name must be 1..=64 ASCII chars from [A-Za-z0-9_.-]".to_owned(),
             ));
         }
+        let plugin_token = generate_plugin_token();
         {
             let mut g = self.entries.lock().await;
             g.insert(
                 name.clone(),
                 SupervisedEntry {
                     spec: spec.clone(),
+                    auth_token: plugin_token.clone(),
                     restarts: 0,
                     dropped_events: 0,
                     last_error: None,
@@ -203,7 +201,6 @@ impl PluginHost {
         }
 
         let socket_path = self.socket_path.clone();
-        let auth_token = Arc::clone(&self.auth_token);
         let entries = Arc::clone(&self.entries);
         let trace = self.trace.clone();
 
@@ -215,7 +212,7 @@ impl PluginHost {
                 cmd.args(&spec.args)
                     .env("MUXPILOT_PLUGIN_SOCKET", &socket_path)
                     .env("MUXPILOT_PLUGIN_NAME", &spec.name)
-                    .env("MUXPILOT_PLUGIN_TOKEN", auth_token.as_str())
+                    .env("MUXPILOT_PLUGIN_TOKEN", &plugin_token)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -517,7 +514,6 @@ async fn handle_plugin_conn(
     stream: UnixStream,
     conn_id: u64,
     entries: Arc<Mutex<HashMap<String, SupervisedEntry>>>,
-    expected_token: Arc<String>,
     trace: FlightRecorder,
 ) -> Result<(), CoreError> {
     let (rd, mut wr) = stream.into_split();
@@ -550,11 +546,6 @@ async fn handle_plugin_conn(
         .get("token")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if !constant_time_eq(got_token.as_bytes(), expected_token.as_bytes()) {
-        return Err(CoreError::Plugin(format!(
-            "unauthorized plugin hello for {plugin_name}"
-        )));
-    }
 
     let (tx, mut rx) = mpsc::channel::<String>(PLUGIN_QUEUE_CAPACITY);
     {
@@ -562,6 +553,11 @@ async fn handle_plugin_conn(
         let entry = g.get_mut(&plugin_name).ok_or_else(|| {
             CoreError::Plugin(format!("unregistered plugin rejected: {plugin_name}"))
         })?;
+        if !constant_time_eq(got_token.as_bytes(), entry.auth_token.as_bytes()) {
+            return Err(CoreError::Plugin(format!(
+                "unauthorized plugin hello for {plugin_name}"
+            )));
+        }
         if entry.live.is_some() {
             return Err(CoreError::Plugin(format!(
                 "plugin already connected: {plugin_name}"

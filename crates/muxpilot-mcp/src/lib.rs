@@ -121,6 +121,31 @@ async fn write_json_line(stdout: &mut tokio::io::Stdout, value: &Value) -> std::
     stdout.flush().await
 }
 
+fn parse_slot_arg(args: &Value) -> Result<Option<u32>, String> {
+    match args.get("slot") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| if n >= 1 { u32::try_from(n).ok() } else { None })
+            .map(Some)
+            .ok_or_else(|| format!("invalid slot argument: {v} (expected integer >= 1)")),
+    }
+}
+
+fn parse_close_slot_arg(args: &Value) -> Result<Option<u32>, String> {
+    match args.get("slot") {
+        None => Ok(None),
+        Some(Value::String(s)) if s == "all" => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| if n >= 1 { u32::try_from(n).ok() } else { None })
+            .map(Some)
+            .ok_or_else(|| {
+                format!("invalid slot argument for pane_close: {v} (expected integer >= 1 or \"all\")")
+            }),
+    }
+}
+
 /// Dispatch a single MCP tool call (exposed publicly for integration tests).
 pub async fn dispatch_tool(
     engine: &MuxPilotEngine,
@@ -128,7 +153,11 @@ pub async fn dispatch_tool(
     args: &Value,
     enable_advanced: bool,
 ) -> Result<Value, String> {
-    let slot = args.get("slot").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    let slot = if name == "pane_close" {
+        parse_close_slot_arg(args)?
+    } else {
+        parse_slot_arg(args)?
+    };
     let pane_id = args.get("pane_id").and_then(Value::as_str);
 
     match name {
@@ -187,12 +216,8 @@ pub async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing required argument: prompt_pattern".to_owned())?;
             let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000);
-            engine
-                .send_keys(slot, pane_id, input, true, true)
-                .await
-                .map_err(|e| e.to_string())?;
             let (matched, read) = engine
-                .watch_pattern(slot, pane_id, prompt_pattern, timeout_ms)
+                .repl_exec(slot, pane_id, input, prompt_pattern, timeout_ms)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "matched": matched, "read": read }))
@@ -210,12 +235,7 @@ pub async fn dispatch_tool(
             Ok(json!({ "matched": matched, "read": read }))
         }
         "pane_close" => {
-            let close_target = if args.get("slot").and_then(Value::as_str) == Some("all") {
-                None
-            } else {
-                slot
-            };
-            let res = engine.close_slot(close_target).await.map_err(|e| e.to_string())?;
+            let res = engine.close_slot(slot).await.map_err(|e| e.to_string())?;
             Ok(json!({ "results": res }))
         }
         "pane_read" => {

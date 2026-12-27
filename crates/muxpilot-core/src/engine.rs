@@ -51,7 +51,6 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        let pid = std::process::id();
         Self {
             socket: TmuxSocket::default(),
             session: "muxpilot".to_owned(),
@@ -60,7 +59,7 @@ impl Default for EngineConfig {
             redact_default: true,
             fold_default: true,
             max_pane_lines: PaneBuffer::DEFAULT_MAX_LINES,
-            owner_id: format!("mp-{pid}"),
+            owner_id: "muxpilot-default".to_owned(),
             plugin_socket: None,
         }
     }
@@ -333,14 +332,19 @@ impl MuxPilotEngine {
                         }
                     }
                     Ok(Notification::Pause { pane_id }) => {
-                        if let Ok(snap) = client_bg.resync_and_continue(&pane_id).await {
-                            let mut g = bufs_bg.lock().await;
-                            let entry = g
-                                .entry(pane_id.clone())
-                                .or_insert_with(|| PaneBuffer::new(max_lines));
-                            entry.resync_snapshot(&snap);
-                        }
-                        let _ = notify_bg.send(pane_id);
+                        let client_resync = client_bg.clone();
+                        let bufs_resync = Arc::clone(&bufs_bg);
+                        let notify_resync = notify_bg.clone();
+                        tokio::spawn(async move {
+                            if let Ok(snap) = client_resync.resync_and_continue(&pane_id).await {
+                                let mut g = bufs_resync.lock().await;
+                                let entry = g
+                                    .entry(pane_id.clone())
+                                    .or_insert_with(|| PaneBuffer::new(max_lines));
+                                entry.resync_snapshot(&snap);
+                            }
+                            let _ = notify_resync.send(pane_id);
+                        });
                     }
                     Ok(Notification::Exit { .. }) => break,
                     Ok(_) => {}
@@ -564,14 +568,48 @@ impl MuxPilotEngine {
                 .label
                 .as_deref()
                 .map_or_else(|| format!("agent:{slot_num}"), |l| format!("agent:{slot_num} · {l}"));
-            let cmd = build_new_window(
-                &self.client.capabilities(),
-                Some(&self.cfg.session),
-                Some(&win_name),
-                true,
-                Some("#{pane_id}"),
-            );
-            self.client.execute_raw(&cmd).await?.trim().to_owned()
+            let caps = self.client.capabilities();
+            if caps.rewrite_neww_as_split_break {
+                // Create detached pane explicitly and break THAT pane ID so user focus is untouched.
+                let new_pane = self
+                    .client
+                    .execute_raw(&format_command(&[
+                        "split-window",
+                        "-d",
+                        "-t",
+                        &self.cfg.session,
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                    ]))
+                    .await?
+                    .trim()
+                    .to_owned();
+                self.client
+                    .execute_raw(&format_command(&[
+                        "break-pane",
+                        "-d",
+                        "-s",
+                        &new_pane,
+                        "-n",
+                        &win_name,
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                    ]))
+                    .await?
+                    .trim()
+                    .to_owned()
+            } else {
+                let cmd = build_new_window(
+                    &caps,
+                    Some(&self.cfg.session),
+                    Some(&win_name),
+                    true,
+                    Some("#{pane_id}"),
+                );
+                self.client.execute_raw(&cmd).await?.trim().to_owned()
+            }
         } else {
             let cmd = format_command(&[
                 "split-window",
@@ -745,6 +783,12 @@ impl MuxPilotEngine {
                         .to_owned(),
                 ));
             }
+            if !self.pane_in_session(raw_id).await {
+                return Err(CoreError::PolicyRefused(format!(
+                    "native pane {raw_id} does not belong to session '{}'",
+                    self.cfg.session
+                )));
+            }
             self.ensure_buffer_seeded(raw_id).await?;
             (raw_id.clone(), None, false, false)
         } else {
@@ -770,16 +814,19 @@ impl MuxPilotEngine {
         // Wait for kernel shell readiness (line editor active or prompt settled).
         self.wait_for_shell_ready(&pane_id, Duration::from_secs(10)).await?;
 
-        // Snapshot starting cursor & clear stale OSC 133 state.
+        // Snapshot starting cursor, monotonic OSC 133 counters, and subscribe BEFORE sending.
         let start_cursor = self.pane_cursor(&pane_id).await;
+        let start_started_count = self.pane_started_count_snapshot(&pane_id).await;
+        let start_finish_count = self.pane_finish_count_snapshot(&pane_id).await;
         let mut notify_rx = self.output_notify.subscribe();
 
-        // Send bare command literally using hex mode + Enter so nothing is swallowed or expanded.
+        // Send bare command + CR (Enter) in ONE `send-keys -H` command.
+        // Do NOT `;`-chain commands on one control-mode line: tmux emits one
+        // `%begin/%end` block per `;`-separated command, which shifts reply framing!
+        let mut payload = req.command.as_bytes().to_vec();
+        payload.push(b'\r');
         self.client
-            .execute_raw(&build_send_literal_bytes(&pane_id, req.command.as_bytes()))
-            .await?;
-        self.client
-            .execute_raw(&build_send_key_names(&pane_id, &["Enter"]))
+            .execute_raw(&build_send_literal_bytes(&pane_id, &payload))
             .await?;
 
         self.trace.record(
@@ -791,6 +838,7 @@ impl MuxPilotEngine {
         let timeout_ms = req.timeout_ms.unwrap_or(60_000).min(1_500_000);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let quiescence = Duration::from_millis(req.quiescence_ms.unwrap_or(700));
+        let hooked_fallback_grace = quiescence.max(Duration::from_millis(2_500));
         let pattern_re = req
             .until_pattern
             .as_deref()
@@ -798,14 +846,12 @@ impl MuxPilotEngine {
 
         let mut last_change = Instant::now();
         let mut saw_output = false;
+        let mut saw_osc_start = false;
         let completed_by;
         let mut exit_code: Option<i32> = None;
         let mut timed_out = false;
         let mut prev_cursor = start_cursor;
-
-        // Snapshot monotonic OSC 133 start/completion counters before sending the command.
-        let start_started_count = self.pane_started_count_snapshot(&pane_id).await;
-        let start_finish_count = self.pane_finish_count_snapshot(&pane_id).await;
+        let mut prev_tail_len = 0usize;
         let mut accepted = false;
 
         loop {
@@ -824,13 +870,24 @@ impl MuxPilotEngine {
                 prev_cursor = cur_cursor;
             }
 
-            if !accepted && self.pane_started_count_snapshot(&pane_id).await > start_started_count {
+            if !saw_osc_start
+                && self.pane_started_count_snapshot(&pane_id).await > start_started_count
+            {
+                saw_osc_start = true;
                 accepted = true;
             }
 
             // Layer 1: Race-free OSC 133 completion marker with exact exit code.
             let (cur_finish_count, cur_exit, tail_text) =
                 self.pane_progress_snapshot(&pane_id, start_cursor).await;
+            if tail_text.len() != prev_tail_len {
+                if tail_text.len() > prev_tail_len {
+                    saw_output = true;
+                    accepted = true;
+                }
+                prev_tail_len = tail_text.len();
+                last_change = now;
+            }
             if cur_finish_count > start_finish_count {
                 accepted = true;
                 completed_by = "osc133";
@@ -859,11 +916,29 @@ impl MuxPilotEngine {
             if last_change.elapsed() >= Duration::from_millis(150)
                 && let Ok(info) = self.fetch_pane_info(&pane_id).await {
                     if info.is_dead {
+                        if let Ok(st_raw) = self
+                            .client
+                            .execute_raw(&format_command(&[
+                                "display-message",
+                                "-p",
+                                "-t",
+                                &pane_id,
+                                "#{pane_dead_status}",
+                            ]))
+                            .await
+                        {
+                            exit_code = st_raw.trim().parse::<i32>().ok();
+                        }
                         completed_by = "process_exit";
                         break;
                     }
-                    // Layer 4: Quiescence fallback (used when shell hooks aren't active or REPL/custom cmd).
-                    if !hooked && saw_output && last_change.elapsed() >= quiescence {
+                    // Layer 4: Quiescence fallback. If hooks were supposedly active but the
+                    // shell lost them (e.g. `exec bash`, subshell, or REPL), fall back after
+                    // a grace period instead of hanging for the full 60s timeout.
+                    let can_quiesce = !hooked
+                        || (!saw_osc_start && last_change.elapsed() >= hooked_fallback_grace)
+                        || !crate::platform::is_shell_name(&info.foreground_cmd);
+                    if can_quiesce && saw_output && last_change.elapsed() >= quiescence {
                         completed_by = "quiescence";
                         break;
                     }
@@ -1034,6 +1109,56 @@ impl MuxPilotEngine {
         Ok((matched, read))
     }
 
+    /// Send input + Enter to a REPL under the pane send lock and watch from a pre-send cursor
+    /// so fast REPL responses can never race ahead of the pattern watch.
+    pub async fn repl_exec(
+        &self,
+        slot: Option<u32>,
+        pane_id_override: Option<&str>,
+        input: &str,
+        prompt_pattern: &str,
+        timeout_ms: u64,
+    ) -> Result<(bool, ReadResult), CoreError> {
+        let (pane_id, _) = self.resolve_existing_pane(slot, pane_id_override).await?;
+        let lock = self.pane_send_lock(&pane_id).await;
+        let _guard = lock.lock().await;
+
+        let start_cursor = self.pane_cursor(&pane_id).await;
+        let re = Regex::new(prompt_pattern).ok();
+        let mut rx = self.output_notify.subscribe();
+
+        let mut payload = input.as_bytes().to_vec();
+        payload.push(b'\r');
+        self.client
+            .execute_raw(&build_send_literal_bytes(&pane_id, &payload))
+            .await?;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(1_500_000));
+        let matched = loop {
+            let (_, _, tail) = self.pane_progress_snapshot(&pane_id, start_cursor).await;
+            let hit = re
+                .as_ref()
+                .map_or_else(|| tail.contains(prompt_pattern), |r| r.is_match(&tail));
+            if hit {
+                break true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200).min(deadline.saturating_duration_since(now)),
+                rx.recv(),
+            )
+            .await;
+        };
+
+        let read = self
+            .read_pane_internal(&pane_id, Some(start_cursor), None, None, true, true)
+            .await?;
+        Ok((matched, read))
+    }
+
     /// Inspect a pane for an approval/permission prompt and return its SHA-256 screen digest.
     ///
     /// Derives `semantic` from the **exact same `capture-pane` snapshot** hashed into `digest`
@@ -1152,17 +1277,14 @@ impl MuxPilotEngine {
             });
         }
 
-        // Send key + Enter atomically in one control-mode line (no inter-command gap).
-        let key = match decision {
-            ApprovalDecision::ApproveOnce => "y",
-            ApprovalDecision::Deny => "n",
+        // Send key + CR (Enter) in ONE `send-keys -H` command (single tmux -C reply, no gap).
+        let payload: &[u8] = match decision {
+            ApprovalDecision::ApproveOnce => b"y\r",
+            ApprovalDecision::Deny => b"n\r",
         };
-        let combined = format!(
-            "{} ; {}",
-            build_send_literal_bytes(&pane_id, key.as_bytes()),
-            build_send_key_names(&pane_id, &["Enter"])
-        );
-        self.client.execute_raw(&combined).await?;
+        self.client
+            .execute_raw(&build_send_literal_bytes(&pane_id, payload))
+            .await?;
 
         self.trace.record(
             "approval_respond",
@@ -1229,6 +1351,12 @@ impl MuxPilotEngine {
                         .to_owned(),
                 ));
             }
+            if !self.pane_in_session(pid).await {
+                return Err(CoreError::PolicyRefused(format!(
+                    "native pane {pid} does not belong to session '{}'",
+                    self.cfg.session
+                )));
+            }
             return Ok((pid.to_owned(), None));
         }
         let n = slot.unwrap_or(1);
@@ -1237,6 +1365,25 @@ impl MuxPilotEngine {
             .get(&n)
             .ok_or_else(|| CoreError::NotFound(format!("slot {n} is not open")))?;
         Ok((rec.pane_id.clone(), Some(n)))
+    }
+
+    async fn pane_in_session(&self, pane_id: &str) -> bool {
+        let cmd = format_command(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{session_name}\t#{pane_id}",
+        ]);
+        match self.client.execute_raw(&cmd).await {
+            Ok(out) => {
+                let mut parts = out.trim_end().split('\t');
+                let sess = parts.next().unwrap_or("");
+                let id = parts.next().unwrap_or("");
+                sess == self.cfg.session && id == pane_id
+            }
+            Err(_) => false,
+        }
     }
 
     async fn pane_exists(&self, pane_id: &str) -> bool {

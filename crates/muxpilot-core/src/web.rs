@@ -240,7 +240,7 @@ async fn handle_connection(
         }
         let chunk = buf.get(..n).unwrap_or(&[]);
         total.extend_from_slice(chunk);
-        if total.len() > MAX_REQUEST_BYTES {
+        if total.len().saturating_sub(body_start) > MAX_REQUEST_BYTES {
             write_response(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"body too large"}"#).await?;
             return Ok(());
         }
@@ -482,47 +482,73 @@ async fn stream_sse(
         "X-Accel-Buffering: no\r\n",
         "X-Content-Type-Options: nosniff\r\n\r\n"
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
+    match tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => return Ok(()),
+    }
 
     let mut rx = engine.subscribe_output();
-    let mut last_cursor: Option<u64> = None;
+    let mut last_sig: Option<(u64, usize)> = None;
+    let mut target_pane = engine
+        .pane_state(slot, None)
+        .await
+        .ok()
+        .map(|s| s.pane_id);
 
     // Emit initial snapshot immediately if the slot is already open.
     if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await {
-        last_cursor = Some(rd.cursor);
+        last_sig = Some((rd.cursor, rd.text.len()));
         let st = engine.pane_state(slot, None).await.ok();
         let data = json!({ "read": rd, "state": st });
-        write_sse_event(stream, "pane", &data).await?;
-    } else {
-        write_sse_event(
-            stream,
-            "waiting",
-            &json!({ "slot": slot.unwrap_or(1), "message": "slot not open yet" }),
-        )
-        .await?;
+        if write_sse_event(stream, "pane", &data).await.is_err() {
+            return Ok(());
+        }
+    } else if write_sse_event(
+        stream,
+        "waiting",
+        &json!({ "slot": slot.unwrap_or(1), "message": "slot not open yet" }),
+    )
+    .await
+    .is_err()
+    {
+        return Ok(());
     }
 
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
-            Ok(Ok(_pane_id)) => {
+            Ok(Ok(ev_pane_id)) => {
+                // Skip unrelated pane chatter when we already know this slot's pane_id.
+                if let Some(ref tp) = target_pane
+                    && *tp != ev_pane_id
+                {
+                    continue;
+                }
                 // Coalesce bursty output chunks slightly so mobile browsers stay snappy.
                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                 while rx.try_recv().is_ok() {}
-                if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await
-                    && last_cursor != Some(rd.cursor)
-                {
-                    last_cursor = Some(rd.cursor);
-                    let st = engine.pane_state(slot, None).await.ok();
-                    let data = json!({ "read": rd, "state": st });
-                    if write_sse_event(stream, "pane", &data).await.is_err() {
-                        break;
+                if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await {
+                    let sig = (rd.cursor, rd.text.len());
+                    if last_sig != Some(sig) {
+                        last_sig = Some(sig);
+                        let st = engine.pane_state(slot, None).await.ok();
+                        if target_pane.is_none() {
+                            target_pane = st.as_ref().map(|s| s.pane_id.clone());
+                        }
+                        let data = json!({ "read": rd, "state": st });
+                        if write_sse_event(stream, "pane", &data).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                 if let Ok(rd) = engine.read_pane(slot, None, None, None, None, fold, redact).await {
-                    last_cursor = Some(rd.cursor);
+                    last_sig = Some((rd.cursor, rd.text.len()));
                     let st = engine.pane_state(slot, None).await.ok();
                     let data = json!({ "read": rd, "state": st });
                     if write_sse_event(stream, "pane", &data).await.is_err() {
@@ -533,9 +559,12 @@ async fn stream_sse(
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             Err(_) => {
                 // Heartbeat keeps proxies/tablets from closing idle SSE streams.
-                if stream.write_all(b": keepalive\n\n").await.is_err()
-                    || stream.flush().await.is_err()
-                {
+                let ping = tokio::time::timeout(WRITE_TIMEOUT, async {
+                    stream.write_all(b": keepalive\n\n").await?;
+                    stream.flush().await
+                })
+                .await;
+                if !matches!(ping, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -551,8 +580,18 @@ async fn write_sse_event(
 ) -> std::io::Result<()> {
     let json_text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
     let frame = format!("event: {event}\ndata: {json_text}\n\n");
-    stream.write_all(frame.as_bytes()).await?;
-    stream.flush().await
+    match tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(frame.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SSE write timed out",
+        )),
+    }
 }
 
 fn find_double_crlf(bytes: &[u8]) -> Option<usize> {
@@ -563,6 +602,37 @@ fn split_path_query(target: &str) -> (&str, &str) {
     target.split_once('?').unwrap_or((target, ""))
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'+' {
+            out.push(b' ');
+            i = i.saturating_add(1);
+        } else if b == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2)))
+            && let (Some(h), Some(l)) = (hex_val(hi), hex_val(lo))
+        {
+            out.push((h << 4) | l);
+            i = i.saturating_add(3);
+        } else {
+            out.push(b);
+            i = i.saturating_add(1);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_query(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in query.split('&') {
@@ -570,7 +640,7 @@ fn parse_query(query: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(k.to_owned(), v.to_owned());
+        map.insert(percent_decode(k), percent_decode(v));
     }
     map
 }

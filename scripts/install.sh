@@ -37,7 +37,14 @@ curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMPDIR}/${ASSET}"
 curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "${TMPDIR}/${ASSET}.sha256"
 
 echo "Verifying SHA-256 checksum..."
-(cd "${TMPDIR}" && (sha256sum -c "${ASSET}.sha256" || shasum -a 256 -c "${ASSET}.sha256"))
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "${TMPDIR}" && sha256sum -c "${ASSET}.sha256")
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "${TMPDIR}" && shasum -a 256 -c "${ASSET}.sha256")
+else
+  echo "Error: neither sha256sum nor shasum found to verify checksum" >&2
+  exit 1
+fi
 
 mkdir -p "${INSTALL_DIR}"
 install -m 0755 "${TMPDIR}/${ASSET}" "${INSTALL_DIR}/muxpilot"

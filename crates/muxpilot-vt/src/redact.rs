@@ -35,7 +35,7 @@ fn build_rules() -> Vec<Rule> {
     let defs: &[(&'static str, &'static str, bool)] = &[
         (
             "private_key",
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)",
             false,
         ),
         ("aws_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", false),
@@ -46,7 +46,7 @@ fn build_rules() -> Vec<Rule> {
         ),
         (
             "anthropic_or_openai_key",
-            r"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,255}\b",
+            r"\bsk-(?:ant-|live-|test-|proj-)?[A-Za-z0-9_-]{20,255}\b|\brk_(?:live|test)_[A-Za-z0-9]{20,255}\b",
             false,
         ),
         ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}\b", false),
@@ -58,17 +58,17 @@ fn build_rules() -> Vec<Rule> {
         ),
         (
             "bearer_token",
-            r"(?i)(authorization\s*:\s*bearer\s+)([A-Za-z0-9._~+/=-]{12,})",
+            r#"(?i)(authorization["']?\s*[:=]\s*["']?bearer\s+)([A-Za-z0-9._~+/=-]{12,})"#,
             true,
         ),
         (
             "url_password",
-            r"(?i)([a-z][a-z0-9+.-]*://[^:\s/@]+:)([^@\s/]{4,})@",
+            r"(?i)([a-z][a-z0-9+.-]*://[^:\s/@]*:)([^@\s/]{4,})@",
             true,
         ),
         (
             "env_secret",
-            r#"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|PRIVATE_TOKEN|CLIENT_SECRET)\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
+            r#"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN|AUTH_TOKEN|PRIVATE_TOKEN|CLIENT_SECRET|AWS_SESSION_TOKEN|PRIVATE_KEY|PASSWORD|DB_PASS|TOKEN)["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
             true,
         ),
     ];
@@ -91,23 +91,36 @@ static ANSI_CSI_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").ok());
 static ANSI_OSC_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").ok());
+static ANSI_DCS_APC_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\x1b[P_^X][^\x07\x1b]*(?:\x07|\x1b\\)").ok());
+static ANSI_ESC2_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\x1b[()*+\-./][ -~]|\x1b[@-Z\\\-_]").ok());
 static CANDIDATE_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{28,}").ok());
 
-/// Strip ANSI CSI/OSC escape sequences so injected color/style codes cannot split a secret.
+/// Strip ANSI CSI/OSC/DCS/APC/2-byte ESC sequences and backspace characters
+/// so injected terminal control codes cannot split a secret.
 #[must_use]
 pub fn strip_ansi_sequences(input: &str) -> String {
-    if !input.contains('\x1b') {
+    if !input.contains('\x1b') && !input.contains('\x08') {
         return input.to_owned();
     }
-    let after_osc = match ANSI_OSC_RE.as_ref() {
-        Some(re) => re.replace_all(input, "").into_owned(),
-        None => input.to_owned(),
-    };
-    match ANSI_CSI_RE.as_ref() {
-        Some(re) => re.replace_all(&after_osc, "").into_owned(),
-        None => after_osc,
+    let mut cur = input.to_owned();
+    for re in [
+        ANSI_OSC_RE.as_ref(),
+        ANSI_DCS_APC_RE.as_ref(),
+        ANSI_CSI_RE.as_ref(),
+        ANSI_ESC2_RE.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        cur = re.replace_all(&cur, "").into_owned();
     }
+    if cur.contains('\x08') {
+        cur.retain(|c| c != '\x08');
+    }
+    cur
 }
 
 /// Compute Shannon entropy in bits per byte over ASCII token bytes.

@@ -1,4 +1,10 @@
 //! End-to-end tests for the compact MCP tool surface over live `tmux`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use muxpilot_core::{EngineConfig, MuxPilotEngine, TmuxSocket};
 use muxpilot_mcp::{dispatch_tool, tool_definitions};
@@ -73,6 +79,11 @@ async fn mcp_default_surface_and_roundtrip() {
         .await
         .expect("safe tmux_raw");
     assert!(raw_ok.get("output").is_some() && raw_ok.get("redacted_count").is_some());
+
+    // MP-003: invalid slot values must error instead of falling back to closing all slots.
+    assert!(dispatch_tool(&engine, "pane_close", &json!({ "slot": "1" }), false).await.is_err());
+    assert!(dispatch_tool(&engine, "pane_close", &json!({ "slot": -1 }), false).await.is_err());
+    assert!(dispatch_tool(&engine, "pane_close", &json!({ "slot": 0 }), false).await.is_err());
 
     let closed = dispatch_tool(&engine, "pane_close", &json!({ "slot": "all" }), false)
         .await

@@ -77,7 +77,7 @@ pub fn quote_tmux_arg(arg: &str) -> String {
 
     let safe_bare = arg
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'%' | b'@' | b'$' | b'='));
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'%' | b'@' | b'='));
     if safe_bare {
         return arg.to_owned();
     }

@@ -95,7 +95,7 @@ flowchart TB
 - **`crates/muxpilot-vt`** — Bounded per-pane VT ring buffer powered by `vte`, alternate-screen detection (`?1049h`/`?47h`), monotonic `seq` delta cursors, race-free `osc133_finished_count`, semantic classifier (`idle_shell`, `running`, `waiting_for_input`, `permission_prompt`, `alternate_screen_tui`, `dead`), token folder, and default-on secret redactor.
 - **`crates/muxpilot-core`** — Persistent `ControlModeClient` (`-f ignore-size`, `pause-after` flow control, graceful detach), **SSH `ControlMaster`** transport (`SshTarget` with flag-injection validation & POSIX quoting), Linux `/proc` + `tcgetattr` PTY readiness probe, subshell-proof bash/zsh/fish OSC 133 hooks, slot ownership + `borrow` protection, SHA-256 approval-digest lock, `FlightRecorder`, zero-dependency **`web`** tablet companion bridge, and Unix-socket NDJSON **`PluginHost`**.
 - **`crates/muxpilot-mcp`** — Compact 14-tool default stdio MCP server (+2 opt-in advanced tools: `tmux_raw`, `plugin_call`).
-- **`crates/muxpilot-cli`** — Single stripped binary (`muxpilot mcp | web | info | exec | panes | state | bench`).
+- **`crates/muxpilot-cli`** — Single stripped binary (`muxpilot mcp | web | info | exec | panes | state | bench | doctor | register`).
 - **`plugins/python-sdk`** — Zero-dependency async Python SDK (`muxpilot_sdk`) + examples (`smart_reducer.py`, `event_notifier.py`, `termux_notifier.py`).
 - **`docs/`** — Interactive GitHub Pages showcase & documentation frontend.
 - **`scripts/build-termux.sh`** — Cross-compilation helper for ARM64 Linux and Android Termux.
@@ -195,7 +195,7 @@ To enable `tmux_raw` and `plugin_call` (plus auto-launch a Python plugin):
 }
 ```
 
-### 3. Direct CLI
+### 4. Direct CLI
 
 ```bash
 # Show detected tmux version, capabilities, and plugins
@@ -208,7 +208,7 @@ To enable `tmux_raw` and `plugin_call` (plus auto-launch a Python plugin):
 ./target/release/muxpilot state --slot 1
 ```
 
-### 4. Remote SSH (`ControlMaster`) — Linux Servers or Android Termux
+### 5. Remote SSH (`ControlMaster`) — Linux Servers or Android Termux
 
 ```bash
 # Control a remote Linux server over a single multiplexed SSH + tmux -C pipe
@@ -221,7 +221,7 @@ To enable `tmux_raw` and `plugin_call` (plus auto-launch a Python plugin):
   exec "ls -la"
 ```
 
-### 5. Tablet Companion Web Bridge
+### 6. Tablet Companion Web Bridge
 
 ```bash
 # Safe loopback default
@@ -232,7 +232,7 @@ MUXPILOT_WEB_TOKEN="replace-with-strong-secret" \
   ./target/release/muxpilot web --bind 0.0.0.0:7878
 ```
 
-### 6. Write a Python Plugin (Crash-Isolated)
+### 7. Write a Python Plugin (Crash-Isolated)
 
 Plugins run out-of-process over a Unix-domain NDJSON socket. If a plugin crashes or hangs, `muxpilot` isolates the timeout and restarts it automatically without dropping your `tmux` sessions.
 
@@ -261,7 +261,7 @@ See [`plugins/examples/`](plugins/examples/) for:
 - `termux_notifier.py` — calls `termux-notification` (or `MUXPILOT_WEBHOOK_URL`) on non-zero exits
 - `android_adb.py` — opt-in Android automation over official Wireless Debugging / ADB (`open_app`, compact `ui_tree`, `ui_inspect`, **SHA-256 `tap_locked`**, `swipe`, `type_text`, `keyevent`, `logcat_tail`, `device_status`); unit-tested in `plugins/tests/test_android_adb.py`
 
-### 7. Android Termux / ARM64 Build
+### 8. Android Termux / ARM64 Build
 
 ```bash
 ./scripts/build-termux.sh aarch64-unknown-linux-musl
@@ -275,7 +275,7 @@ See [`plugins/examples/`](plugins/examples/) for:
 
 1. **Zero-panic runtime discipline:** All workspace crates enforce `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::todo, clippy::unimplemented, clippy::dbg_macro)]` and compile with `panic = "unwind"` + `catch_unwind` containment.
 2. **Default-on secret redaction (floor, not guarantee):** Strips ANSI CSI/OSC escapes before matching, masks AWS, GitHub, OpenAI/Anthropic, Google, Slack, JWT, Bearer, URL-embedded passwords, credential assignments, streaming multi-line PEM private keys across `seq` boundaries, and conservative high-entropy unprefixed tokens (skipping lowercase hex SHAs), plus supports caller-supplied custom regexes via `redact_secrets_with_custom`. Treat this as a **defense-in-depth floor**: regex/entropy cannot guarantee 100% recall on arbitrary custom formats, unlabelled low-entropy passwords, or encoded payloads.
-3. **SHA-256 approval-digest lock (hardened, not kernel-atomic):** `approval_inspect` classifies semantic state from the exact same `capture-pane` snapshot it hashes. `approval_respond` validates the 64-char hex digest, refuses dead panes, performs a 90 ms double-capture stability check (blocking mid-flight flicker/redraws and logging `approval_flicker_blocked`), and sends key + `Enter` in a single `tmux -C` command line (`send-keys -H ... ; send-keys ... Enter`). Because `tmux` has no atomic PTY compare-and-swap against asynchronous app writes, this sharply narrows — rather than mathematically eliminates — TOCTOU races; true zero-TOCTOU approvals require structured out-of-band agent-harness permission callbacks.
+3. **SHA-256 approval-digest lock (hardened, not kernel-atomic):** `approval_inspect` classifies semantic state from the exact same `capture-pane` snapshot it hashes. `approval_respond` validates the 64-char hex digest, refuses dead panes, performs a 90 ms double-capture stability check (blocking mid-flight flicker/redraws and logging `approval_flicker_blocked`), and sends key + CR (`0x0d`) in a **single** `send-keys -H` command (one `tmux -C` reply, no inter-command gap). Because `tmux` has no atomic PTY compare-and-swap against asynchronous app writes, this sharply narrows — rather than mathematically eliminates — TOCTOU races; true zero-TOCTOU approvals require structured out-of-band agent-harness permission callbacks.
 4. **Strict slot ownership & persistence:** Created panes are tagged with `@muxpilot_owner`, `@muxpilot_slot`, and `@muxpilot_kind`. Human panes are never clobbered or killed; `borrow`ed panes are released with zero keys sent.
 5. **SSH option-injection defense:** `SshTarget::validate` rejects hosts starting with `-` or containing whitespace/control bytes, and all remote tmux arguments use strict POSIX single-quoting.
 6. **Web bridge hardening (and transport limits):** `muxpilot web` **fails closed** if bound to a non-loopback address without a non-empty bearer token, validates exact `Origin` host matching across all `/api/*` routes (blocking `null` and lookalike hosts like `localhost.evil.com`), restricts `?token=` strictly to `GET /api/stream` (for `EventSource`), enforces `10 s` read / `5 s` write timeouts, `16 KiB` header cap, rejects chunked transfer encoding, caps concurrent connections (`64`) and SSE streams (`16`), and emits `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `CSP` headers. **Threat-model note:** `muxpilot web` speaks plain HTTP without built-in TLS—always put LAN/remote access behind **Tailscale/WireGuard, SSH port-forwarding, or a TLS reverse proxy** rather than exposing it to untrusted networks.

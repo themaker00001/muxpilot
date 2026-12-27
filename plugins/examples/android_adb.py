@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python-sdk"))
 
 from muxpilot_sdk import MuxPilotPlugin  # noqa: E402
 
-_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*$")
+_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 _KEY_RE = re.compile(r"^(?:KEYCODE_[A-Z0-9_]+|\d+)$")
 _BOUNDS_RE = re.compile(r"^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
@@ -117,9 +117,21 @@ def _escape_adb_input_text(text: str) -> str:
 
 
 def _dump_ui_nodes(max_nodes: int = 120) -> list[dict[str, Any]]:
-    _run_adb(["shell", "uiautomator", "dump", "/sdcard/mp_ui.xml"])
-    xml_text = _run_adb(["shell", "cat", "/sdcard/mp_ui.xml"])
-    return parse_ui_tree(xml_text, max_nodes=max_nodes)
+    import uuid
+
+    tmp_xml = f"/data/local/tmp/mp_ui_{os.getpid()}_{uuid.uuid4().hex[:8]}.xml"
+    try:
+        _run_adb(["shell", "rm", "-f", tmp_xml])
+        dump_out = _run_adb(["shell", "uiautomator", "dump", tmp_xml])
+        if "ERROR:" in dump_out or "UI hierchary dumped to:" not in dump_out:
+            raise RuntimeError(f"uiautomator dump failed: {dump_out.strip()}")
+        xml_text = _run_adb(["shell", "cat", tmp_xml])
+        return parse_ui_tree(xml_text, max_nodes=max_nodes)
+    finally:
+        try:
+            _run_adb(["shell", "rm", "-f", tmp_xml])
+        except Exception:  # noqa: BLE001 - best-effort temp cleanup
+            pass
 
 
 def _as_int(value: Any, name: str) -> int:
@@ -130,13 +142,21 @@ def _as_int(value: Any, name: str) -> int:
     return value
 
 
+def _as_max_nodes(value: Any) -> int:
+    if value is None:
+        return 120
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_nodes must be an integer")
+    return max(1, min(value, 300))
+
+
 @plugin.method("device_status")
 def device_status(_params: dict[str, Any]) -> dict[str, Any]:
     devices_raw = _run_adb(["devices"])
     devices = [
         line.split("\t")[0]
         for line in devices_raw.splitlines()[1:]
-        if "\tdevice" in line
+        if "\t" in line and line.split("\t", 1)[1].strip() == "device"
     ]
     battery_raw = _run_adb(["shell", "dumpsys", "battery"])
     level = None
@@ -166,17 +186,21 @@ def open_app(params: dict[str, Any]) -> dict[str, Any]:
 
 @plugin.method("ui_tree")
 def ui_tree(params: dict[str, Any]) -> dict[str, Any]:
-    max_nodes = int(params.get("max_nodes", 120))
-    max_nodes = max(1, min(max_nodes, 300))
+    max_nodes = _as_max_nodes(params.get("max_nodes"))
     nodes = _dump_ui_nodes(max_nodes=max_nodes)
-    return {"count": len(nodes), "nodes": nodes}
+    return {"count": len(nodes), "max_nodes": max_nodes, "nodes": nodes}
 
 
 @plugin.method("ui_inspect")
 def ui_inspect(params: dict[str, Any]) -> dict[str, Any]:
-    max_nodes = max(1, min(int(params.get("max_nodes", 120)), 300))
+    max_nodes = _as_max_nodes(params.get("max_nodes"))
     nodes = _dump_ui_nodes(max_nodes=max_nodes)
-    return {"count": len(nodes), "digest": compute_ui_digest(nodes), "nodes": nodes}
+    return {
+        "count": len(nodes),
+        "max_nodes": max_nodes,
+        "digest": compute_ui_digest(nodes),
+        "nodes": nodes,
+    }
 
 
 @plugin.method("tap_locked")
@@ -186,7 +210,8 @@ def tap_locked(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("missing required argument: digest")
     x = _as_int(params.get("x"), "x")
     y = _as_int(params.get("y"), "y")
-    nodes = _dump_ui_nodes()
+    max_nodes = _as_max_nodes(params.get("max_nodes"))
+    nodes = _dump_ui_nodes(max_nodes=max_nodes)
     actual = compute_ui_digest(nodes)
     if actual != expected:
         raise RuntimeError(

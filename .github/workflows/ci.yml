@@ -26,7 +26,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check strict zero-panic clippy
-        run: cargo clippy --workspace --lib --bins -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit, proptest, and live tmux tests
         run: cargo test --workspace
       - name: Run Python plugin unit tests

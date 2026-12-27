@@ -61,7 +61,9 @@ class TestAndroidAdbPlugin(unittest.TestCase):
 
         def fake_adb_clean(args: list[str], timeout: int = 10) -> str:
             calls.append(args)
-            if args == ["shell", "cat", "/sdcard/mp_ui.xml"]:
+            if args[:3] == ["shell", "uiautomator", "dump"]:
+                return f"UI hierchary dumped to: {args[3]}"
+            if args[:2] == ["shell", "cat"] and args[2].startswith("/data/local/tmp/mp_ui_"):
                 return SAMPLE_XML
             return ""
 
@@ -76,7 +78,9 @@ class TestAndroidAdbPlugin(unittest.TestCase):
 
         def fake_adb_mutated(args: list[str], timeout: int = 10) -> str:
             calls.append(args)
-            if args == ["shell", "cat", "/sdcard/mp_ui.xml"]:
+            if args[:3] == ["shell", "uiautomator", "dump"]:
+                return f"UI hierchary dumped to: {args[3]}"
+            if args[:2] == ["shell", "cat"] and args[2].startswith("/data/local/tmp/mp_ui_"):
                 return MUTATED_XML
             return ""
 
@@ -84,6 +88,16 @@ class TestAndroidAdbPlugin(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ui digest mismatch"):
                 android_adb.tap_locked({"x": 900, "y": 2100, "digest": digest})
             self.assertNotIn(["shell", "input", "tap", "900", "2100"], calls)
+
+        # MP-016: dump ERROR must fail closed instead of reusing stale XML.
+        def fake_adb_error(args: list[str], timeout: int = 10) -> str:
+            if args[:3] == ["shell", "uiautomator", "dump"]:
+                return "ERROR: could not get idle state."
+            return SAMPLE_XML
+
+        with patch.object(android_adb, "_run_adb", side_effect=fake_adb_error):
+            with self.assertRaisesRegex(RuntimeError, "uiautomator dump failed"):
+                android_adb.tap_locked({"x": 900, "y": 2100, "digest": digest})
 
 
 if __name__ == "__main__":

@@ -200,6 +200,7 @@ impl FrameDecoder {
             if let Some(hdr) = parse_block_marker(line, b"%end ")
                 && hdr.timestamp == block.header.timestamp
                 && hdr.number == block.header.number
+                && hdr.flags == block.header.flags
             {
                 self.active_bytes = 0;
                 return Some(ControlFrame::Reply(CommandReply {
@@ -211,6 +212,7 @@ impl FrameDecoder {
             if let Some(hdr) = parse_block_marker(line, b"%error ")
                 && hdr.timestamp == block.header.timestamp
                 && hdr.number == block.header.number
+                && hdr.flags == block.header.flags
             {
                 self.active_bytes = 0;
                 return Some(ControlFrame::Reply(CommandReply {
@@ -262,6 +264,9 @@ fn parse_block_marker(line: &[u8], prefix: &[u8]) -> Option<BlockHeader> {
     let timestamp = parts.next()?.parse::<u64>().ok()?;
     let number = parts.next()?.parse::<u64>().ok()?;
     let flags = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some(BlockHeader {
         timestamp,
         number,
@@ -441,17 +446,18 @@ mod tests {
         // Must NOT be mistaken for an async notification or terminator!
         assert!(dec.feed_line(b"%output %0 fake line").is_none());
         assert!(dec.feed_line(b"%end 1700000000 99 0").is_none());
+        assert!(dec.feed_line(b"%end 1700000000 7 1").is_none());
+        assert!(dec.feed_line(b"%end 1700000000 7 0 trailing").is_none());
         let frame = dec.feed_line(b"%end 1700000000 7 0").unwrap();
         assert!(!dec.in_block());
 
-        match frame {
-            ControlFrame::Reply(reply) => {
-                assert!(reply.ok);
-                assert_eq!(reply.header.number, 7);
-                assert_eq!(reply.text(), "%output %0 fake line\n%end 1700000000 99 0");
-            }
-            ControlFrame::Notification(_) => panic!("expected reply"),
-        }
+        assert!(matches!(
+            frame,
+            ControlFrame::Reply(ref reply)
+                if reply.ok
+                    && reply.header.number == 7
+                    && reply.text() == "%output %0 fake line\n%end 1700000000 99 0\n%end 1700000000 7 1\n%end 1700000000 7 0 trailing"
+        ));
     }
 
     #[test]

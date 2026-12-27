@@ -100,6 +100,11 @@ pub fn fold_lines(lines: &[String]) -> FoldedOutput {
         }
 
         // Collapse consecutive duplicates (except blank lines — cap multiple blanks to 1).
+        if cleaned.trim().is_empty() {
+            flush_dup(&mut out, &mut dup_line, &mut dup_count, &mut folded_lines);
+            out.push(cleaned);
+            continue;
+        }
         match dup_line.as_deref() {
             Some(prev) if prev == cleaned => {
                 dup_count = dup_count.saturating_add(1);

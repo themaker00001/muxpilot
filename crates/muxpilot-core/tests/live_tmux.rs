@@ -1,4 +1,10 @@
 //! Live integration tests running against isolated `tmux` sockets.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use muxpilot_core::{
     ApprovalDecision, EngineConfig, ExecRequest, MuxPilotEngine, OpenSlotRequest, PluginSpec,
